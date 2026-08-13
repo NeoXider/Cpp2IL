@@ -161,6 +161,38 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
         return best.Address;
     }
 
+    protected override void AttemptInstructionAnalysisToFillGaps()
+    {
+        base.AttemptInstructionAnalysisToFillGaps();
+
+        if (il2cpp_codegen_initialize_runtime_metadata == 0
+            || il2cpp_codegen_initialize_runtime_metadata_inline != 0)
+            return;
+
+        // Recent ARM64 Unity builds use two siblings around the same implementation:
+        // a call+barrier wrapper and a B-only inline thunk which returns the initialized handle.
+        // The generic thunk finder looks for a branch to the wrapper and therefore misses the sibling.
+        var wrapper = NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(
+            _appContext.Binary, il2cpp_codegen_initialize_runtime_metadata, false);
+        var implementation = wrapper.FirstOrDefault(instruction => instruction.Mnemonic == Arm64Mnemonic.BL);
+        if (implementation.Mnemonic != Arm64Mnemonic.BL)
+            return;
+
+        var disassembly = DisassembleTextSection();
+        var best = FindPureBranchThunks(disassembly, implementation.BranchTarget)
+            .Where(address => address != il2cpp_codegen_initialize_runtime_metadata)
+            .Select(address => (Address: address, Callers: CountDirectCalls(disassembly, address)))
+            .OrderByDescending(candidate => candidate.Callers)
+            .ThenBy(candidate => candidate.Address)
+            .FirstOrDefault();
+
+        if (best.Address == 0 || best.Callers < 2)
+            return;
+
+        il2cpp_codegen_initialize_runtime_metadata_inline = best.Address;
+        Logger.VerboseNewline($"\tRecovered ARM64 inline metadata initializer at 0x{best.Address:X} ({best.Callers} direct callers)");
+    }
+
     private IEnumerable<ulong> FindPureBranchThunks(List<Arm64Instruction> disassembly, ulong target)
     {
         for (var index = 0; index < disassembly.Count; index++)

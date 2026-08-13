@@ -261,7 +261,9 @@ public abstract class BaseKeyFunctionAddresses
         if (il2cpp_codegen_initialize_runtime_metadata != 0)
         {
             Logger.Verbose("\tLooking for il2cpp_codegen_initialize_runtime_metadata_inline as a thunk of the metadata init...");
-            il2cpp_codegen_initialize_runtime_metadata_inline = FindAllThunkFunctions(il2cpp_codegen_initialize_runtime_metadata).FirstOrDefault();
+            var inlineThunk = FindAllThunkFunctions(il2cpp_codegen_initialize_runtime_metadata).FirstOrDefault();
+            if (inlineThunk != 0)
+                il2cpp_codegen_initialize_runtime_metadata_inline = inlineThunk;
             Logger.VerboseNewline($"Found at 0x{il2cpp_codegen_initialize_runtime_metadata_inline:X}");
         }
 
