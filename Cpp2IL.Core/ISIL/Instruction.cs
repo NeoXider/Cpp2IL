@@ -96,6 +96,8 @@ public class Instruction : IOperand
             case OpCode.Add:
             case OpCode.Subtract:
             case OpCode.Multiply:
+            case OpCode.UnsignedMultiplyHigh:
+            case OpCode.SignedMultiplyHigh:
             case OpCode.Divide:
             case OpCode.Modulo:
             case OpCode.ShiftLeft:
@@ -159,6 +161,7 @@ public class Instruction : IOperand
             OpCode.Box => [_operands[2]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                or OpCode.UnsignedMultiplyHigh or OpCode.SignedMultiplyHigh
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 => [_operands[2], _operands[1]],

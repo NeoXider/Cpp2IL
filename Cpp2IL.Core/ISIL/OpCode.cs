@@ -62,6 +62,18 @@ public enum OpCode
     /// <summary>Multiplies op 2 by op 3, and moves the result into op 1</summary>
     Multiply,
 
+    /// <summary>
+    /// Multiplies the two unsigned 64-bit values in op 2 and op 3 and moves bits 127:64
+    /// of the exact 128-bit product into op 1.
+    /// </summary>
+    UnsignedMultiplyHigh,
+
+    /// <summary>
+    /// Multiplies the two signed 64-bit values in op 2 and op 3 and moves bits 127:64
+    /// of the exact two's-complement 128-bit product into op 1.
+    /// </summary>
+    SignedMultiplyHigh,
+
     /// <summary>Divides op 2 by op 3, and moves the result into op 1</summary>
     Divide,
 

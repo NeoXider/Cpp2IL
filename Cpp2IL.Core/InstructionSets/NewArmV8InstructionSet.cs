@@ -751,6 +751,23 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             case Arm64Mnemonic.UMULL:
                 Add(address, OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
                 break;
+            case Arm64Mnemonic.UMULH:
+            case Arm64Mnemonic.SMULH:
+                {
+                    // A64 defines only a 64-bit integer form for *MULH. Keep this as a dedicated
+                    // ISIL operation: a normal 64-bit MUL has already discarded the high half.
+                    var destination = IsReg31(instruction.Op0Reg)
+                        ? new Register(null, "TEMP")
+                        : ConvertOperand(instruction, 0);
+                    Add(address,
+                        instruction.Mnemonic == Arm64Mnemonic.UMULH
+                            ? OpCode.UnsignedMultiplyHigh
+                            : OpCode.SignedMultiplyHigh,
+                        destination,
+                        ConvertOperand(instruction, 1),
+                        ConvertOperand(instruction, 2));
+                    break;
+                }
             case Arm64Mnemonic.MNEG:
             case Arm64Mnemonic.SMNEGL:
             case Arm64Mnemonic.UMNEGL:

@@ -427,6 +427,12 @@ public static class LocalVariables
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method);
                     break;
+                case OpCode.UnsignedMultiplyHigh:
+                    changed |= PropagateMultiplyHigh(instruction, method, signed: false);
+                    break;
+                case OpCode.SignedMultiplyHigh:
+                    changed |= PropagateMultiplyHigh(instruction, method, signed: true);
+                    break;
                 case OpCode.Divide or OpCode.Modulo:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
                     break;
@@ -483,6 +489,16 @@ public static class LocalVariables
                 return SetTypeIfUnknown(destination, integerType);
 
         return false;
+    }
+
+    private static bool PropagateMultiplyHigh(Instruction instruction, MethodAnalysisContext method, bool signed)
+    {
+        if (instruction.Operands[0] is not LocalVariable destination)
+            return false;
+
+        return SetTypeIfUnknown(destination, signed
+            ? method.AppContext.SystemTypes.SystemInt64Type
+            : method.AppContext.SystemTypes.SystemUInt64Type);
     }
 
     private static TypeAnalysisContext? IntegerResultType(IOperand operand, MethodAnalysisContext method)

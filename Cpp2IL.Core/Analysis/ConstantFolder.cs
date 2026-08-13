@@ -44,6 +44,10 @@ public static class ConstantFolder
                 case OpCode.Xor: return ToConstant(instruction, a ^ b);
                 case OpCode.ShiftLeft: return ToConstant(instruction, a << (int)(b & 0x3F));
                 case OpCode.ShiftRight: return ToConstant(instruction, a >> (int)(b & 0x3F));
+                case OpCode.UnsignedMultiplyHigh:
+                    return ToConstant(instruction, unchecked((long)MultiplyHighMath.Unsigned(unchecked((ulong)a), unchecked((ulong)b))));
+                case OpCode.SignedMultiplyHigh:
+                    return ToConstant(instruction, MultiplyHighMath.Signed(a, b));
             }
         }
 

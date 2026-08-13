@@ -556,6 +556,20 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.UnsignedMultiplyHigh:
+            case OpCode.SignedMultiplyHigh:
+                {
+                    var signed = instruction.OpCode == OpCode.SignedMultiplyHigh;
+                    var expectedType = signed
+                        ? context.AppContext.SystemTypes.SystemInt64Type
+                        : context.AppContext.SystemTypes.SystemUInt64Type;
+                    EmitMultiplyHighCore(instructions, module.CorLibTypeFactory, signed,
+                        () => LoadOperand(instruction.Operands[1], method, locals, writeLine, expectedType),
+                        () => LoadOperand(instruction.Operands[2], method, locals, writeLine, expectedType),
+                        () => StoreToOperand(instruction.Operands[0], method, locals, writeLine));
+                    break;
+                }
+
             case OpCode.Not:
             case OpCode.Negate:
                 LoadOperand(instruction.Operands[1], method, locals, writeLine);
@@ -627,6 +641,126 @@ public static class IlGenerator
         loadValue();
         instructions.Add(CilOpCodes.Call, abs);
         storeResult();
+    }
+
+    /// <summary>
+    /// Emits an exact 64x64 to high-64 multiply using four 32x32 products. This intentionally
+    /// avoids floating point, BigInteger and Int128 so recovered assemblies remain portable to
+    /// the Unity/Mono profiles that the original games target.
+    /// </summary>
+    internal static void EmitMultiplyHighCore(CilInstructionCollection instructions, CorLibTypeFactory factory,
+        bool signed, Action loadLeft, Action loadRight, Action storeResult)
+    {
+        var body = instructions.Owner;
+        var left = new CilLocalVariable(factory.UInt64);
+        var right = new CilLocalVariable(factory.UInt64);
+        var leftLow = new CilLocalVariable(factory.UInt64);
+        var leftHigh = new CilLocalVariable(factory.UInt64);
+        var rightLow = new CilLocalVariable(factory.UInt64);
+        var rightHigh = new CilLocalVariable(factory.UInt64);
+        var lowProduct = new CilLocalVariable(factory.UInt64);
+        var crossLeft = new CilLocalVariable(factory.UInt64);
+        var crossRight = new CilLocalVariable(factory.UInt64);
+        var highProduct = new CilLocalVariable(factory.UInt64);
+        var middle = new CilLocalVariable(factory.UInt64);
+
+        foreach (var local in new[]
+                 {
+                     left, right, leftLow, leftHigh, rightLow, rightHigh,
+                     lowProduct, crossLeft, crossRight, highProduct, middle,
+                 })
+            body.LocalVariables.Add(local);
+
+        loadLeft();
+        instructions.Add(CilOpCodes.Conv_U8);
+        instructions.Add(CilOpCodes.Stloc, left);
+        loadRight();
+        instructions.Add(CilOpCodes.Conv_U8);
+        instructions.Add(CilOpCodes.Stloc, right);
+
+        EmitLow32(left, leftLow);
+        EmitHigh32(left, leftHigh);
+        EmitLow32(right, rightLow);
+        EmitHigh32(right, rightHigh);
+        EmitProduct(leftLow, rightLow, lowProduct);
+        EmitProduct(leftLow, rightHigh, crossLeft);
+        EmitProduct(leftHigh, rightLow, crossRight);
+        EmitProduct(leftHigh, rightHigh, highProduct);
+
+        // middle = (lowProduct >> 32) + (uint)crossLeft + (uint)crossRight
+        instructions.Add(CilOpCodes.Ldloc, lowProduct);
+        instructions.Add(CilOpCodes.Ldc_I4, 32);
+        instructions.Add(CilOpCodes.Shr_Un);
+        EmitLow32OnStack(crossLeft);
+        instructions.Add(CilOpCodes.Add);
+        EmitLow32OnStack(crossRight);
+        instructions.Add(CilOpCodes.Add);
+        instructions.Add(CilOpCodes.Stloc, middle);
+
+        // unsignedHigh = highProduct + (crossLeft >> 32) + (crossRight >> 32) + (middle >> 32)
+        instructions.Add(CilOpCodes.Ldloc, highProduct);
+        EmitHigh32OnStack(crossLeft);
+        instructions.Add(CilOpCodes.Add);
+        EmitHigh32OnStack(crossRight);
+        instructions.Add(CilOpCodes.Add);
+        EmitHigh32OnStack(middle);
+        instructions.Add(CilOpCodes.Add);
+
+        if (signed)
+        {
+            // For two's-complement operands:
+            // signedHigh = unsignedHigh - ((left >> 63) * right) - ((right >> 63) * left).
+            EmitSignCorrection(left, right);
+            instructions.Add(CilOpCodes.Sub);
+            EmitSignCorrection(right, left);
+            instructions.Add(CilOpCodes.Sub);
+            instructions.Add(CilOpCodes.Conv_I8);
+        }
+
+        storeResult();
+
+        void EmitLow32(CilLocalVariable source, CilLocalVariable destination)
+        {
+            EmitLow32OnStack(source);
+            instructions.Add(CilOpCodes.Stloc, destination);
+        }
+
+        void EmitLow32OnStack(CilLocalVariable source)
+        {
+            instructions.Add(CilOpCodes.Ldloc, source);
+            instructions.Add(CilOpCodes.Conv_U4);
+            instructions.Add(CilOpCodes.Conv_U8);
+        }
+
+        void EmitHigh32(CilLocalVariable source, CilLocalVariable destination)
+        {
+            EmitHigh32OnStack(source);
+            instructions.Add(CilOpCodes.Stloc, destination);
+        }
+
+        void EmitHigh32OnStack(CilLocalVariable source)
+        {
+            instructions.Add(CilOpCodes.Ldloc, source);
+            instructions.Add(CilOpCodes.Ldc_I4, 32);
+            instructions.Add(CilOpCodes.Shr_Un);
+        }
+
+        void EmitProduct(CilLocalVariable first, CilLocalVariable second, CilLocalVariable destination)
+        {
+            instructions.Add(CilOpCodes.Ldloc, first);
+            instructions.Add(CilOpCodes.Ldloc, second);
+            instructions.Add(CilOpCodes.Mul);
+            instructions.Add(CilOpCodes.Stloc, destination);
+        }
+
+        void EmitSignCorrection(CilLocalVariable signSource, CilLocalVariable multiplier)
+        {
+            instructions.Add(CilOpCodes.Ldloc, signSource);
+            instructions.Add(CilOpCodes.Ldc_I4, 63);
+            instructions.Add(CilOpCodes.Shr_Un);
+            instructions.Add(CilOpCodes.Ldloc, multiplier);
+            instructions.Add(CilOpCodes.Mul);
+        }
     }
 
     internal static void EmitFloatMaxNumberCore(CilInstructionCollection instructions, CorLibTypeFactory factory,
