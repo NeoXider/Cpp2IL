@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using Disarm;
+using Disarm.InternalDisassembly;
 using Cpp2IL.Core.Logging;
 using Cpp2IL.Core.Utils;
 
@@ -8,6 +9,9 @@ namespace Cpp2IL.Core.Il2CppApiFunctions;
 
 public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
 {
+    private const int MaxWriteBarrierInstructions = 24;
+    private const int MaxWriteBarrierThunkDepth = 4;
+
     private List<Arm64Instruction>? _cachedDisassembledBytes;
 
     private List<Arm64Instruction> DisassembleTextSection()
@@ -112,6 +116,90 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
         Logger.VerboseNewline($"Success. IsInst found at 0x{lastCall.BranchTarget:X}");
         return lastCall.BranchTarget;
     }
+
+    protected override ulong GetWriteBarrier()
+    {
+        Logger.Verbose("\tLooking for Il2CppCodeGenWriteBarrier via the ARM64 card-table implementation...");
+
+        var disassembly = DisassembleTextSection();
+        var implementations = FindWriteBarrierImplementations(disassembly).ToList();
+        var aliases = new HashSet<ulong>(implementations);
+        var frontier = implementations;
+
+        // Managed code normally calls a tiny codegen thunk, not the card-table implementation itself.
+        // Walk the B-only thunk chain outwards and select the alias with the strongest direct BL usage.
+        for (var depth = 0; depth < MaxWriteBarrierThunkDepth && frontier.Count > 0; depth++)
+        {
+            var next = new List<ulong>();
+            foreach (var target in frontier)
+            {
+                foreach (var thunk in FindAllThunkFunctions(target, 4).Distinct())
+                {
+                    if (aliases.Add(thunk))
+                        next.Add(thunk);
+                }
+            }
+
+            frontier = next;
+        }
+
+        var best = aliases
+            .Select(address => (Address: address, Callers: CountDirectCalls(disassembly, address)))
+            .OrderByDescending(candidate => candidate.Callers)
+            .ThenBy(candidate => candidate.Address)
+            .FirstOrDefault();
+
+        // Agreement from at least two managed call sites avoids accepting an unrelated GC helper.
+        if (best.Address == 0 || best.Callers < 2)
+        {
+            Logger.VerboseNewline($"Not found ({implementations.Count} implementation candidate(s)). Write barriers disabled?");
+            return 0;
+        }
+
+        Logger.VerboseNewline($"Found at 0x{best.Address:X} ({best.Callers} direct callers, {implementations.Count} implementation candidate(s), {aliases.Count} thunk alias(es))");
+        return best.Address;
+    }
+
+    private IEnumerable<ulong> FindWriteBarrierImplementations(List<Arm64Instruction> disassembly)
+    {
+        for (var start = 0; start < disassembly.Count; start++)
+        {
+            if (!IsFunctionStart(disassembly, start))
+                continue;
+
+            var sawFlagBranch = false;
+            var sawPageShift = false;
+            var sawPageExtract = false;
+            var sawAtomicCall = false;
+
+            for (var offset = 0; offset < MaxWriteBarrierInstructions && start + offset < disassembly.Count; offset++)
+            {
+                var instruction = disassembly[start + offset];
+
+                if (offset > 0 && IsFunctionStart(disassembly, start + offset))
+                    break;
+
+                sawFlagBranch |= instruction.Mnemonic is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ;
+                sawPageShift |= instruction.Mnemonic == Arm64Mnemonic.LSR
+                                && instruction.Op1Reg == Arm64Register.X0
+                                && instruction.Op2Imm == 12;
+                sawPageExtract |= instruction.Mnemonic == Arm64Mnemonic.UBFX
+                                  && instruction.Op1Reg == Arm64Register.X0;
+                sawAtomicCall |= instruction.Mnemonic == Arm64Mnemonic.BL;
+
+                if (instruction.Mnemonic is not (Arm64Mnemonic.RET or Arm64Mnemonic.RETAA or Arm64Mnemonic.RETAB))
+                    continue;
+
+                if (sawFlagBranch && sawPageShift && sawPageExtract && sawAtomicCall)
+                    yield return disassembly[start].Address;
+
+                break;
+            }
+        }
+    }
+
+    private static int CountDirectCalls(IEnumerable<Arm64Instruction> disassembly, ulong target) =>
+        disassembly.Count(instruction => instruction.Mnemonic == Arm64Mnemonic.BL && instruction.BranchTarget == target);
 
     protected override ulong FindFunctionThisIsAThunkOf(ulong thunkPtr, bool prioritiseCall = false)
     {
