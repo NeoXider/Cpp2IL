@@ -9,6 +9,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using ReflectionMethodAttributes = System.Reflection.MethodAttributes;
+using ReflectionTypeAttributes = System.Reflection.TypeAttributes;
 
 namespace Cpp2IL.Core.Tests;
 
@@ -84,5 +85,112 @@ public class IlGeneratorTests
             "trailing non-parameter operand must not be emitted as a call argument");
         Assert.That(il.Count(i => i.OpCode == CilOpCodes.Ldloc), Is.EqualTo(2),
             "expected exactly two Ldloc instructions for the two parameters of the target method");
+    }
+
+    [Test]
+    public void InterfaceCall_EmitsCallvirt()
+    {
+        var app = Cpp2IlApi.CurrentAppContext!;
+        var assembly = app.Assemblies[0];
+        var interfaceContext = assembly.InjectType(
+            "Cpp2IL.Core.Tests",
+            "ITestInterface",
+            null,
+            ReflectionTypeAttributes.Public | ReflectionTypeAttributes.Interface | ReflectionTypeAttributes.Abstract);
+        var targetContext = new InjectedMethodAnalysisContext(
+            interfaceContext,
+            "Invoke",
+            app.SystemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Abstract | ReflectionMethodAttributes.Virtual,
+            []);
+        var callerContext = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "Caller",
+            app.SystemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            []);
+        var receiver = new LocalVariable("receiver", new Register(null, "X0"), interfaceContext);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph(
+        [
+            new Instruction(0, OpCode.CallVoid, targetContext, receiver),
+            new Instruction(1, OpCode.Return),
+        ]);
+        callerContext.Locals = [receiver];
+        callerContext.ParameterLocals = [receiver];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("InterfaceCallTest.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var interfaceDefinition = new TypeDefinition(
+            "Cpp2IL.Core.Tests",
+            "ITestInterface",
+            TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        module.TopLevelTypes.Add(interfaceDefinition);
+        var targetDefinition = new MethodDefinition(
+            "Invoke",
+            MethodAttributes.Public | MethodAttributes.Abstract | MethodAttributes.Virtual | MethodAttributes.NewSlot,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        interfaceDefinition.Methods.Add(targetDefinition);
+        targetContext.PutExtraData("AsmResolverMethod", targetDefinition);
+        interfaceContext.PutExtraData("AsmResolverType", interfaceDefinition);
+
+        var host = new TypeDefinition("Cpp2IL.Core.Tests", "Host", TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(host);
+        var callerDefinition = new MethodDefinition(
+            "Caller",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        host.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(il.Any(i => i.OpCode == CilOpCodes.Callvirt), Is.True);
+            Assert.That(il.Any(i => i.OpCode == CilOpCodes.Call), Is.False);
+        }
+    }
+
+    [Test]
+    public void ExtendedIntegerAdd_EmitsSignExtendAndShift()
+    {
+        var app = Cpp2IlApi.CurrentAppContext!;
+        var caller = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "ExtendedAdd",
+            app.SystemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            []);
+        var left = new LocalVariable("left", new Register(null, "X1"));
+        var right = new LocalVariable("right", new Register(null, "X2"));
+        var result = new LocalVariable("result", new Register(null, "X0"));
+        var add = new Instruction(0, OpCode.Add, result, left, right)
+        {
+            IntegerSource2Modifier = new(IntegerExtendKind.SignExtend32, 4),
+        };
+        caller.ControlFlowGraph = new ISILControlFlowGraph([add, new Instruction(1, OpCode.Return)]);
+        caller.Locals = [left, right, result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ExtendedAddTest.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var host = new TypeDefinition("Cpp2IL.Core.Tests", "Host", TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(host);
+        var method = new MethodDefinition(
+            "ExtendedAdd",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        host.Methods.Add(method);
+
+        IlGenerator.GenerateIl(caller, method);
+
+        var opcodes = method.CilMethodBody!.Instructions.Select(i => i.OpCode).ToArray();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(opcodes, Does.Contain(CilOpCodes.Conv_I4));
+            Assert.That(opcodes, Does.Contain(CilOpCodes.Conv_I8));
+            Assert.That(opcodes, Does.Contain(CilOpCodes.Shl));
+            Assert.That(opcodes, Does.Contain(CilOpCodes.Add));
+        }
     }
 }

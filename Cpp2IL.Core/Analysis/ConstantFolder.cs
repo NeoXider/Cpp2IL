@@ -62,7 +62,7 @@ public static class ConstantFolder
             case OpCode.Or:
             case OpCode.Xor:
             case OpCode.Add:
-                return Identity(instruction, 0);
+                return instruction.IntegerSource2Modifier == null && Identity(instruction, 0);
             case OpCode.Multiply:
                 return Identity(instruction, 1);
             case OpCode.Subtract:
@@ -114,6 +114,7 @@ public static class ConstantFolder
 
     private static bool ToConstant(Instruction instruction, long value)
     {
+        instruction.IntegerSource2Modifier = null;
         instruction.OpCode = OpCode.Move;
         instruction.SetOperands(instruction.Operands[0], new Immediate(value));
         return true;
@@ -121,6 +122,7 @@ public static class ConstantFolder
 
     private static bool ToMove(Instruction instruction, IOperand source)
     {
+        instruction.IntegerSource2Modifier = null;
         instruction.OpCode = OpCode.Move;
         instruction.SetOperands(instruction.Operands[0], source);
         return true;

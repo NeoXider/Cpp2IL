@@ -404,9 +404,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         InjectedCheckRemover.Run(this);
 
-        InterfaceDispatchRecovery.Run(this);
-
         LocalVariables.ResolveTypesAndFields(this);
+
+        // Runtime-initialized interface metadata globals often remain opaque until the receiver's
+        // exact interface type has propagated through its register copies. Dispatch recovery is
+        // still in SSA here, but now has that type evidence available.
+        InterfaceDispatchRecovery.Run(this);
 
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
         MetadataInitGuardRemover.RunRgctx(this);

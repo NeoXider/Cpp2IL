@@ -31,6 +31,14 @@ public class Instruction : IOperand
     // Exists to clear the return register after a CallVoid, basically.
     public Register? ImplicitDefinition;
 
+    /// <summary>
+    /// Native integer modifier applied to the second arithmetic source. ARM64 encodes operations
+    /// such as <c>ADD Xd, Xn, Wm, SXTW #4</c> in one instruction; keeping this provenance lets
+    /// exact semantic recoveries distinguish it from an unscaled register add without changing
+    /// the generic ISIL operand layout.
+    /// </summary>
+    public IntegerSourceModifier? IntegerSource2Modifier;
+
     public bool IsFallThrough =>
         OpCode switch
         {
@@ -248,6 +256,9 @@ public class Instruction : IOperand
             return false;
 
         if (OpCode != other.OpCode)
+            return false;
+
+        if (IntegerSource2Modifier != other.IntegerSource2Modifier)
             return false;
 
         if (Index != other.Index)

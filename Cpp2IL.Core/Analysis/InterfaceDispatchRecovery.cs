@@ -89,25 +89,32 @@ public static class InterfaceDispatchRecovery
             : secondDefinition is { OpCode: OpCode.Call } ? secondDefinition : null;
         var vtableEntry = ReferenceEquals(slowCall, firstDefinition) ? secondDefinition : firstDefinition;
 
-        // slow path is GetInterfaceInvokeDataFromVTableSlowPath(obj, interface, slot), never resolved
-        if (slowCall is not { Operands: [Immediate, _, _, LocalVariable interfaceArg, LocalVariable slotArg, ..] })
+        // Slow path is GetInterfaceInvokeDataFromVTableSlowPath(obj, interface, slot), never
+        // resolved. Post-v27 metadata pointers may remain runtime globals, so use the receiver's
+        // propagated interface type when the explicit interface operand is still opaque.
+        if (slowCall is not { Operands.Count: >= 5 }
+            || slowCall.Operands[0] is not Immediate
+            || slowCall.Operands[2] is not LocalVariable receiver)
             return null;
 
-        if (ChaseCopies(definitions, interfaceArg) is not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext declaringInterface] })
+        var explicitInterface = ResolveInterfaceOperand(definitions, slowCall.Operands[3]);
+        var receiverInterface = InterfaceType(receiver.Type);
+
+        if (explicitInterface != null && receiverInterface != null && !SameInterface(explicitInterface, receiverInterface))
             return null;
 
-        if (declaringInterface is RuntimeMethodInfoAnalysisContext
-            || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } || declaringInterface.IsInterface))
+        var declaringInterface = explicitInterface ?? receiverInterface;
+        if (declaringInterface == null)
             return null;
 
-        if (ChaseCopies(definitions, slotArg) is not { OpCode: OpCode.Move, Operands: [_, Immediate slotImmediate] }
+        if (ResolveImmediate(definitions, slowCall.Operands[4]) is not { } slotImmediate
             || slotImmediate.Value is < 0 or > ushort.MaxValue)
             return null;
 
         var slot = (int)slotImmediate.Value;
 
         // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot) is not { } klassLocal)
+        if (MatchVTableEntryChain(definitions, vtableEntry, slot, receiver) is not { } klassLocal)
             return null;
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
@@ -119,7 +126,19 @@ public static class InterfaceDispatchRecovery
         return new Match(resolved, phi, merge, slowCall, klassLocal);
     }
 
-    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot)
+    private static LocalVariable? MatchVTableEntryChain(
+        Dictionary<LocalVariable, Instruction> definitions,
+        Instruction? vtableEntry,
+        int slot,
+        LocalVariable receiver)
+        => MatchShiftedVTableEntryChain(definitions, vtableEntry, slot, receiver)
+           ?? MatchArm64ExtendedRegisterVTableEntryChain(definitions, vtableEntry, slot, receiver);
+
+    private static LocalVariable? MatchShiftedVTableEntryChain(
+        Dictionary<LocalVariable, Instruction> definitions,
+        Instruction? vtableEntry,
+        int slot,
+        LocalVariable receiver)
     {
         if (vtableEntry is not { OpCode: OpCode.Add, Operands: [_, LocalVariable addLeft, LocalVariable addRight] })
             return null;
@@ -128,7 +147,7 @@ public static class InterfaceDispatchRecovery
             ? (addRight, addLeft)
             : (addLeft, addRight);
 
-        if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] })
+        if (!IsClassLoadFromReceiver(definitions, klassCandidate, receiver))
             return null;
 
         if (ChaseCopies(definitions, sum) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable shifted, Immediate { Value: VTableOffset }] })
@@ -154,6 +173,169 @@ public static class InterfaceDispatchRecovery
 
         return klassCandidate;
     }
+
+    // Clang commonly folds ((interfaceOffset + slot) << 4) into
+    // `ADD Xd, Xn, Wm, SXTW #4`. This matcher is fail-closed on the modifier preserved by the
+    // ARM64 lifter; an ordinary add with the same data-flow shape is deliberately rejected.
+    private static LocalVariable? MatchArm64ExtendedRegisterVTableEntryChain(
+        Dictionary<LocalVariable, Instruction> definitions,
+        Instruction? vtableEntry,
+        int slot,
+        LocalVariable receiver)
+    {
+        if (!TryGetLocalPlusImmediate(vtableEntry, VTableOffset, out var entryBase)
+            || Definition(definitions, entryBase) is not
+            {
+                OpCode: OpCode.Add,
+                Operands: [_, LocalVariable klass, LocalVariable adjustedOffset],
+                IntegerSource2Modifier: { Extend: IntegerExtendKind.SignExtend32, Shift: InvokeDataShift },
+            })
+            return null;
+
+        if (!IsClassLoadFromReceiver(definitions, klass, receiver)
+            || !MatchesSlotAdjustedInterfaceOffset(definitions, adjustedOffset, slot))
+            return null;
+
+        return klass;
+    }
+
+    private static bool MatchesSlotAdjustedInterfaceOffset(
+        Dictionary<LocalVariable, Instruction> definitions,
+        LocalVariable adjustedOffset,
+        int slot)
+    {
+        var definition = ChaseCopies(definitions, adjustedOffset);
+
+        if (slot == 0 && definition is
+            { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }] })
+            return true;
+
+        if (definition is not { OpCode: OpCode.Add, Operands.Count: 3 } add
+            || !TryGetOperandPlusImmediate(add, slot, out var offsetOperand))
+            return false;
+
+        return offsetOperand switch
+        {
+            MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 } => true,
+            LocalVariable local => ChaseCopies(definitions, local) is
+                { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }] },
+            _ => false,
+        };
+    }
+
+    private static bool TryGetLocalPlusImmediate(Instruction? instruction, long immediate, out LocalVariable local)
+    {
+        local = null!;
+        if (instruction is not { OpCode: OpCode.Add, Operands.Count: 3 })
+            return false;
+
+        if (instruction.Operands[1] is LocalVariable left
+            && instruction.Operands[2] is Immediate { Value: var rightValue }
+            && rightValue == immediate)
+        {
+            local = left;
+            return true;
+        }
+
+        if (instruction.Operands[2] is LocalVariable right
+            && instruction.Operands[1] is Immediate { Value: var leftValue }
+            && leftValue == immediate)
+        {
+            local = right;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryGetOperandPlusImmediate(Instruction instruction, long immediate, out IOperand operand)
+    {
+        operand = null!;
+        if (instruction.Operands[1] is Immediate { Value: var leftValue } && leftValue == immediate)
+        {
+            operand = instruction.Operands[2];
+            return true;
+        }
+
+        if (instruction.Operands[2] is Immediate { Value: var rightValue } && rightValue == immediate)
+        {
+            operand = instruction.Operands[1];
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsClassLoadFromReceiver(
+        Dictionary<LocalVariable, Instruction> definitions,
+        LocalVariable klass,
+        LocalVariable receiver)
+        => Definition(definitions, klass) is
+               { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable loadBase }] }
+           && SameValue(definitions, loadBase, receiver);
+
+    private static bool SameValue(
+        Dictionary<LocalVariable, Instruction> definitions,
+        LocalVariable left,
+        LocalVariable right)
+        => ReferenceEquals(CopyRoot(definitions, left), CopyRoot(definitions, right));
+
+    private static LocalVariable CopyRoot(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
+    {
+        var visited = new HashSet<LocalVariable>();
+        while (visited.Add(local)
+               && Definition(definitions, local) is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            local = source;
+
+        return local;
+    }
+
+    private static TypeAnalysisContext? ResolveInterfaceOperand(
+        Dictionary<LocalVariable, Instruction> definitions,
+        IOperand operand)
+    {
+        var type = operand switch
+        {
+            TypeAnalysisContext direct => direct,
+            LocalVariable local when ChaseCopies(definitions, local) is
+                { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext resolved] } => resolved,
+            _ => null,
+        };
+
+        return InterfaceType(type);
+    }
+
+    private static TypeAnalysisContext? InterfaceType(TypeAnalysisContext? type)
+    {
+        if (type is RuntimeMethodInfoAnalysisContext or null)
+            return null;
+
+        return type is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } || type.IsInterface
+            ? type
+            : null;
+    }
+
+    private static bool SameInterface(TypeAnalysisContext left, TypeAnalysisContext right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+
+        return left is GenericInstanceTypeAnalysisContext leftGeneric
+               && right is GenericInstanceTypeAnalysisContext rightGeneric
+               && ReferenceEquals(leftGeneric.GenericType, rightGeneric.GenericType)
+               && leftGeneric.GenericArguments.SequenceEqual(rightGeneric.GenericArguments);
+    }
+
+    private static Immediate? ResolveImmediate(
+        Dictionary<LocalVariable, Instruction> definitions,
+        IOperand operand)
+        => operand switch
+        {
+            Immediate immediate => immediate,
+            LocalVariable local when ChaseCopies(definitions, local) is
+                { OpCode: OpCode.Move, Operands: [_, Immediate immediate] } => immediate,
+            _ => null,
+        };
 
     private static Instruction? Definition(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
         => definitions.TryGetValue(local, out var definition) ? definition : null;
@@ -217,6 +399,11 @@ public static class InterfaceDispatchRecovery
 
         dispatch.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
         callingConventions?.RemapRawArguments(dispatch, resolved);
+
+        // The managed interface call now performs the lookup and null check. Keeping the native slow
+        // helper would execute a redundant lookup whose result is no longer consumed.
+        match.SlowCall.OpCode = OpCode.Nop;
+        match.SlowCall.SetOperands();
 
         // name [phi+8] as the hidden MethodInfo param, like ResolveVirtualCalls. A tail call's target
         // register doubles as an argument slot, so a stale [phi] load can turn up as an argument too,

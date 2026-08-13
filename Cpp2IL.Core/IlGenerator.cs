@@ -430,7 +430,12 @@ public static class IlGenerator
                         PushDefaultOf(parameterType, instructions);
                 }
 
-                instructions.Add(CilOpCodes.Call, importedMethod);
+                // An interface target has no concrete body to call non-virtually. Interface dispatch
+                // recovery resolves to the interface slot, so preserve managed dispatch and the null
+                // check by emitting callvirt.
+                instructions.Add(!targetMethod.IsStatic && targetMethod.DeclaringType?.IsInterface == true
+                    ? CilOpCodes.Callvirt
+                    : CilOpCodes.Call, importedMethod);
 
                 // the lifter's guess at whether the callee returns anything can disagree with the
                 // signature we later resolved, so go by the signature and balance the stack
@@ -513,6 +518,20 @@ public static class IlGenerator
                 LoadOperand(instruction.Operands[2], method, locals, writeLine);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
+                if (instruction.IntegerSource2Modifier is { } integerModifier)
+                {
+                    instructions.Add(integerModifier.Extend == IntegerExtendKind.SignExtend32
+                        ? CilOpCodes.Conv_I4
+                        : CilOpCodes.Conv_U4);
+                    instructions.Add(integerModifier.Extend == IntegerExtendKind.SignExtend32
+                        ? CilOpCodes.Conv_I8
+                        : CilOpCodes.Conv_U8);
+                    if (integerModifier.Shift != 0)
+                    {
+                        instructions.Add(CilOpCodes.Ldc_I4, integerModifier.Shift);
+                        instructions.Add(CilOpCodes.Shl);
+                    }
+                }
 
                 switch (instruction.OpCode)
                 {

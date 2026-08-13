@@ -594,7 +594,23 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
                     // a discarded result means this is only about the flags
                     var dest = IsReg31(instruction.Op0Reg) ? new Register(null, "TEMP") : ConvertOperand(instruction, 0);
 
-                    Add(address, isSubtract ? OpCode.Subtract : OpCode.Add, dest, src1, src2);
+                    var arithmetic = Add(address, isSubtract ? OpCode.Subtract : OpCode.Add, dest, src1, src2);
+
+                    // Disarm exposes the extend/shift modifier as a fourth native operand. The
+                    // arithmetic sources above deliberately remain ordinary ISIL operands so SSA
+                    // can still version them; preserve the modifier alongside the instruction for
+                    // exact matchers that must distinguish scaled vtable addressing from a plain add.
+                    if (instruction.Op2Kind == Arm64OperandKind.Register
+                        && instruction.Op3Kind == Arm64OperandKind.Immediate
+                        && instruction.Op3Imm is >= 0 and <= 63)
+                    {
+                        arithmetic.IntegerSource2Modifier = instruction.FinalOpExtendType switch
+                        {
+                            Arm64ExtendType.SXTW => new IntegerSourceModifier(IntegerExtendKind.SignExtend32, (int)instruction.Op3Imm),
+                            Arm64ExtendType.UXTW => new IntegerSourceModifier(IntegerExtendKind.ZeroExtend32, (int)instruction.Op3Imm),
+                            _ => null,
+                        };
+                    }
 
                     if (setsFlags)
                     {
