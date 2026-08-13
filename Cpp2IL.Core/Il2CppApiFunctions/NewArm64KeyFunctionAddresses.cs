@@ -127,13 +127,14 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
         var frontier = implementations;
 
         // Managed code normally calls a tiny codegen thunk, not the card-table implementation itself.
-        // Walk the B-only thunk chain outwards and select the alias with the strongest direct BL usage.
+        // Walk only pure B-only thunk chains outwards. Store-and-tail-call wrappers are deliberately
+        // excluded: rewriting one of those as a write barrier would also erase its managed field store.
         for (var depth = 0; depth < MaxWriteBarrierThunkDepth && frontier.Count > 0; depth++)
         {
             var next = new List<ulong>();
             foreach (var target in frontier)
             {
-                foreach (var thunk in FindAllThunkFunctions(target, 4).Distinct())
+                foreach (var thunk in FindPureBranchThunks(disassembly, target))
                 {
                     if (aliases.Add(thunk))
                         next.Add(thunk);
@@ -156,8 +157,23 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
             return 0;
         }
 
-        Logger.VerboseNewline($"Found at 0x{best.Address:X} ({best.Callers} direct callers, {implementations.Count} implementation candidate(s), {aliases.Count} thunk alias(es))");
+        Logger.VerboseNewline($"Found at 0x{best.Address:X} ({best.Callers} direct callers, {implementations.Count} implementation candidate(s), {aliases.Count - implementations.Count} pure thunk alias(es))");
         return best.Address;
+    }
+
+    private IEnumerable<ulong> FindPureBranchThunks(List<Arm64Instruction> disassembly, ulong target)
+    {
+        for (var index = 0; index < disassembly.Count; index++)
+        {
+            var instruction = disassembly[index];
+            if (instruction.Mnemonic != Arm64Mnemonic.B
+                || instruction.MnemonicConditionCode is not (Arm64ConditionCode.NONE or Arm64ConditionCode.AL)
+                || instruction.BranchTarget != target
+                || !IsFunctionStart(disassembly, index))
+                continue;
+
+            yield return instruction.Address;
+        }
     }
 
     private IEnumerable<ulong> FindWriteBarrierImplementations(List<Arm64Instruction> disassembly)
