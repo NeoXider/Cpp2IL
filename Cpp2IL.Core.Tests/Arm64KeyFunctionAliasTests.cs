@@ -126,6 +126,63 @@ public class Arm64KeyFunctionAliasTests
         Assert.That(aliases, Is.EquivalentTo(new[] { start, start + 4 }));
     }
 
+    [Test]
+    public void RuntimeMetadataInitArguments_RecoversExactGotAndDirectHandleMaterializations()
+    {
+        const ulong indirectStart = 0x1826580;
+        const ulong fullInitializer = 0x1AC99AC;
+        var indirect = Disassemble(indirectStart,
+            0x90011CE0, // adrp x0, 0x3bc2000
+            0xF940D800, // ldr x0, [x0, #0x1b0]
+            0x940A8D09, // bl 0x1ac99ac
+            0xD65F03C0);
+
+        var indirectResult = NewArm64KeyFunctionAddresses.CollectRuntimeMetadataInitArguments(
+            indirect,
+            new HashSet<ulong> { fullInitializer });
+
+        Assert.That(indirectResult, Is.EqualTo(new[]
+        {
+            new NewArm64KeyFunctionAddresses.RuntimeMetadataInitArgument(0x3BC21B0, true),
+        }));
+
+        const ulong directStart = 0x184EF78;
+        const ulong inlineInitializer = 0x1AC99C0;
+        var direct = Disassemble(directStart,
+            0xD00120C0, // adrp x0, 0x3c68000
+            0x9105A000, // add x0, x0, #0x168
+            0x9409EA90, // bl 0x1ac99c0
+            0xD65F03C0);
+
+        var directResult = NewArm64KeyFunctionAddresses.CollectRuntimeMetadataInitArguments(
+            direct,
+            new HashSet<ulong> { inlineInitializer });
+
+        Assert.That(directResult, Is.EqualTo(new[]
+        {
+            new NewArm64KeyFunctionAddresses.RuntimeMetadataInitArgument(0x3C68168, false),
+        }));
+    }
+
+    [Test]
+    public void RuntimeMetadataInitArguments_RejectsClobberedOrUnprovenX0()
+    {
+        const ulong start = 0x1826580;
+        const ulong initializer = 0x1AC99AC;
+        var instructions = Disassemble(start,
+            0x90011CE0, // adrp x0, 0x3bc2000
+            0xAA0103E0, // mov x0, x1 - destroys the proven page provenance
+            0xF940D800, // ldr x0, [x0, #0x1b0]
+            EncodeBranch(Arm64Mnemonic.BL, start + 12, initializer),
+            0xD65F03C0);
+
+        var result = NewArm64KeyFunctionAddresses.CollectRuntimeMetadataInitArguments(
+            instructions,
+            new HashSet<ulong> { initializer });
+
+        Assert.That(result, Is.Empty);
+    }
+
     private static List<Arm64Instruction> Disassemble(ulong start, params uint[] words)
     {
         var bytes = new byte[words.Length * sizeof(uint)];

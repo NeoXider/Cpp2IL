@@ -5,6 +5,7 @@ using Disarm;
 using Disarm.InternalDisassembly;
 using Cpp2IL.Core.Logging;
 using Cpp2IL.Core.Utils;
+using LibCpp2IL;
 
 namespace Cpp2IL.Core.Il2CppApiFunctions;
 
@@ -275,33 +276,167 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
     {
         base.AttemptInstructionAnalysisToFillGaps();
 
-        if (il2cpp_codegen_initialize_runtime_metadata == 0
-            || il2cpp_codegen_initialize_runtime_metadata_inline != 0)
-            return;
+        if (il2cpp_codegen_initialize_runtime_metadata != 0
+            && il2cpp_codegen_initialize_runtime_metadata_inline == 0)
+        {
+            // Recent ARM64 Unity builds use two siblings around the same implementation:
+            // a call+barrier wrapper and a B-only inline thunk which returns the initialized handle.
+            // The generic thunk finder looks for a branch to the wrapper and therefore misses the sibling.
+            var wrapper = NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(
+                _appContext.Binary, il2cpp_codegen_initialize_runtime_metadata, false);
+            var implementation = wrapper.FirstOrDefault(instruction => instruction.Mnemonic == Arm64Mnemonic.BL);
+            if (implementation.Mnemonic == Arm64Mnemonic.BL)
+            {
+                var disassembly = DisassembleTextSection();
+                var best = FindPureBranchThunks(disassembly, implementation.BranchTarget)
+                    .Where(address => address != il2cpp_codegen_initialize_runtime_metadata)
+                    .Select(address => (Address: address, Callers: CountDirectCalls(disassembly, address)))
+                    .OrderByDescending(candidate => candidate.Callers)
+                    .ThenBy(candidate => candidate.Address)
+                    .FirstOrDefault();
 
-        // Recent ARM64 Unity builds use two siblings around the same implementation:
-        // a call+barrier wrapper and a B-only inline thunk which returns the initialized handle.
-        // The generic thunk finder looks for a branch to the wrapper and therefore misses the sibling.
-        var wrapper = NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(
-            _appContext.Binary, il2cpp_codegen_initialize_runtime_metadata, false);
-        var implementation = wrapper.FirstOrDefault(instruction => instruction.Mnemonic == Arm64Mnemonic.BL);
-        if (implementation.Mnemonic != Arm64Mnemonic.BL)
-            return;
+                if (best.Address != 0 && best.Callers >= 2)
+                {
+                    il2cpp_codegen_initialize_runtime_metadata_inline = best.Address;
+                    Logger.VerboseNewline($"\tRecovered ARM64 inline metadata initializer at 0x{best.Address:X} ({best.Callers} direct callers)");
+                }
+            }
+        }
 
-        var disassembly = DisassembleTextSection();
-        var best = FindPureBranchThunks(disassembly, implementation.BranchTarget)
-            .Where(address => address != il2cpp_codegen_initialize_runtime_metadata)
-            .Select(address => (Address: address, Callers: CountDirectCalls(disassembly, address)))
-            .OrderByDescending(candidate => candidate.Callers)
-            .ThenBy(candidate => candidate.Address)
-            .FirstOrDefault();
-
-        if (best.Address == 0 || best.Callers < 2)
-            return;
-
-        il2cpp_codegen_initialize_runtime_metadata_inline = best.Address;
-        Logger.VerboseNewline($"\tRecovered ARM64 inline metadata initializer at 0x{best.Address:X} ({best.Callers} direct callers)");
+        RegisterPost27RuntimeMetadataUsages();
     }
+
+    private void RegisterPost27RuntimeMetadataUsages()
+    {
+        if (_appContext.MetadataVersion < 27 || il2cpp_codegen_initialize_runtime_metadata == 0)
+            return;
+
+        var initTargets = new HashSet<ulong> { il2cpp_codegen_initialize_runtime_metadata };
+        if (il2cpp_codegen_initialize_runtime_metadata_inline != 0)
+            initTargets.Add(il2cpp_codegen_initialize_runtime_metadata_inline);
+
+        var provenArguments = CollectRuntimeMetadataInitArguments(DisassembleTextSection(), initTargets);
+        var registeredAccesses = new HashSet<ulong>();
+        var registeredStorages = new HashSet<ulong>();
+
+        foreach (var argument in provenArguments)
+        {
+            var storageAddress = argument.IsIndirect
+                ? ReadPointer(argument.AccessAddress)
+                : argument.AccessAddress;
+
+            if (storageAddress == 0 || (storageAddress & 7) != 0)
+                continue;
+
+            if (_appContext.LibCpp2IlContext.RegisterPost27MetadataUsage(argument.AccessAddress, storageAddress) == null)
+                continue;
+
+            registeredAccesses.Add(argument.AccessAddress);
+            registeredStorages.Add(storageAddress);
+        }
+
+        Logger.VerboseNewline($"\tRecovered {registeredAccesses.Count} ARM64 post-v27 metadata global access(es) from {provenArguments.Count} validated init call site(s), backed by {registeredStorages.Count} encoded handle slot(s)");
+
+        ulong ReadPointer(ulong address)
+        {
+            if (!_appContext.Binary.TryMapVirtualAddressToRaw(address, out var raw)
+                || raw < 0 || raw + sizeof(ulong) > _appContext.Binary.RawLength)
+                return 0;
+
+            return _appContext.Binary.ReadPointerAtVirtualAddress(address);
+        }
+    }
+
+    internal readonly record struct RuntimeMetadataInitArgument(ulong AccessAddress, bool IsIndirect);
+
+    /// <summary>
+    /// Finds only exact straight-line ARM64 materializations of X0 immediately consumed by a proven
+    /// runtime-metadata initializer: ADRP+ADD passes an encoded handle slot directly, while ADRP+LDR
+    /// loads its address through a relocation/GOT slot. Any other X0 definition or intervening control
+    /// transfer is rejected rather than guessed.
+    /// </summary>
+    internal static IReadOnlyList<RuntimeMetadataInitArgument> CollectRuntimeMetadataInitArguments(
+        IReadOnlyList<Arm64Instruction> disassembly,
+        ISet<ulong> initializerTargets)
+    {
+        const int maxInstructionsBack = 12;
+        var results = new List<RuntimeMetadataInitArgument>();
+
+        for (var callIndex = 0; callIndex < disassembly.Count; callIndex++)
+        {
+            var call = disassembly[callIndex];
+            if (call.Mnemonic != Arm64Mnemonic.BL || !initializerTargets.Contains(call.BranchTarget))
+                continue;
+
+            for (var definitionIndex = callIndex - 1;
+                 definitionIndex >= 0 && callIndex - definitionIndex <= maxInstructionsBack;
+                 definitionIndex--)
+            {
+                var definition = disassembly[definitionIndex];
+                if (IsControlTransfer(definition))
+                    break;
+
+                if (!WritesX0(definition))
+                    continue;
+
+                if (TryResolveX0Materialization(disassembly, definitionIndex, out var argument))
+                    results.Add(argument);
+
+                break;
+            }
+        }
+
+        return results;
+    }
+
+    private static bool TryResolveX0Materialization(
+        IReadOnlyList<Arm64Instruction> disassembly,
+        int definitionIndex,
+        out RuntimeMetadataInitArgument argument)
+    {
+        argument = default;
+        var definition = disassembly[definitionIndex];
+        var isDirect = definition.Mnemonic == Arm64Mnemonic.ADD
+                       && definition.Op0Reg == Arm64Register.X0
+                       && definition.Op1Reg == Arm64Register.X0
+                       && definition.Op2Kind == Arm64OperandKind.Immediate;
+        var isIndirect = definition.Mnemonic == Arm64Mnemonic.LDR
+                         && definition.Op0Reg == Arm64Register.X0
+                         && definition.MemBase == Arm64Register.X0
+                         && definition.MemAddendReg == Arm64Register.INVALID
+                         && definition.MemIndexMode == Arm64MemoryIndexMode.Offset;
+        if (!isDirect && !isIndirect)
+            return false;
+
+        for (var adrpIndex = definitionIndex - 1;
+             adrpIndex >= 0 && definitionIndex - adrpIndex <= 8;
+             adrpIndex--)
+        {
+            var candidate = disassembly[adrpIndex];
+            if (IsControlTransfer(candidate) || WritesX0(candidate) && candidate.Mnemonic != Arm64Mnemonic.ADRP)
+                return false;
+
+            if (candidate.Mnemonic != Arm64Mnemonic.ADRP || candidate.Op0Reg != Arm64Register.X0)
+                continue;
+
+            var page = (ulong)((long)(candidate.Address & ~0xFFFUL) + candidate.Op1Imm);
+            var addend = isDirect ? definition.Op2Imm : definition.MemOffset;
+            argument = new RuntimeMetadataInitArgument((ulong)((long)page + addend), isIndirect);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool WritesX0(Arm64Instruction instruction) =>
+        instruction.Op0Kind == Arm64OperandKind.Register
+        && instruction.Op0Reg is Arm64Register.X0 or Arm64Register.W0;
+
+    private static bool IsControlTransfer(Arm64Instruction instruction) =>
+        instruction.Mnemonic is Arm64Mnemonic.B or Arm64Mnemonic.BL or Arm64Mnemonic.BR or Arm64Mnemonic.BLR
+            or Arm64Mnemonic.RET or Arm64Mnemonic.RETAA or Arm64Mnemonic.RETAB
+        || instruction.Mnemonic is Arm64Mnemonic.CBZ or Arm64Mnemonic.CBNZ or Arm64Mnemonic.TBZ or Arm64Mnemonic.TBNZ
+        || instruction.MnemonicConditionCode is not (Arm64ConditionCode.NONE or Arm64ConditionCode.AL);
 
     private IEnumerable<ulong> FindPureBranchThunks(List<Arm64Instruction> disassembly, ulong target)
     {

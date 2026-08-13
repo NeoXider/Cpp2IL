@@ -32,6 +32,7 @@ public sealed class LibCpp2IlContext
     internal readonly Dictionary<ulong, MetadataUsage> MethodRefsByAddress = new();
     internal readonly Dictionary<ulong, MetadataUsage> FieldRefsByAddress = new();
     internal readonly Dictionary<ulong, MetadataUsage> LiteralsByAddress = new();
+    private readonly Dictionary<ulong, MetadataUsage> _post27MetadataUsagesByAddress = new();
 
     internal LibCpp2IlContext(LibCpp2IlMain.LibCpp2IlSettings settings)
     {
@@ -105,6 +106,9 @@ public sealed class LibCpp2IlContext
 
     public MetadataUsage? CheckForPost27GlobalAt(ulong address)
     {
+        if (_post27MetadataUsagesByAddress.TryGetValue(address, out var registered))
+            return registered;
+
         if (!Binary.TryMapVirtualAddressToRaw(address, out var raw) || raw >= Binary.RawLength)
             return null;
 
@@ -115,6 +119,38 @@ public sealed class LibCpp2IlContext
             return null;
 
         return metadataUsage;
+    }
+
+    /// <summary>
+    /// Registers a post-v27 metadata usage only after an architecture-specific analyzer has proven
+    /// that <paramref name="usageStorageAddress"/> is passed to the runtime metadata initializer.
+    /// The stored word must still have the exact encoded-handle shape used by IL2CPP (32-bit, tagged
+    /// with bit zero) and pass all metadata-kind bounds checks. Nothing is inferred from an arbitrary
+    /// pointer chain, which keeps this fail-closed when unrelated globals happen to contain small values.
+    /// </summary>
+    public MetadataUsage? RegisterPost27MetadataUsage(ulong accessAddress, ulong usageStorageAddress)
+    {
+        if (Metadata.MetadataVersion < 27f
+            || !Binary.TryMapVirtualAddressToRaw(usageStorageAddress, out var raw)
+            || raw < 0 || raw + sizeof(ulong) > Binary.RawLength)
+            return null;
+
+        var encoded = Binary.ReadPointerAtVirtualAddress(usageStorageAddress);
+        if ((encoded >> 32) != 0 || (encoded & 1) == 0)
+            return null;
+
+        var usage = MetadataUsage.DecodeMetadataUsage(encoded, accessAddress, this);
+        if (usage?.IsValid != true)
+            return null;
+
+        if (_post27MetadataUsagesByAddress.TryGetValue(accessAddress, out var existing)
+            && (existing.Type != usage.Type || existing.RawValue != usage.RawValue))
+            return null;
+
+        _post27MetadataUsagesByAddress[accessAddress] = usage;
+        _post27MetadataUsagesByAddress.TryAdd(usageStorageAddress,
+            MetadataUsage.DecodeMetadataUsage(encoded, usageStorageAddress, this)!);
+        return usage;
     }
 
     public MetadataUsage? GetAnyGlobalByAddress(ulong address)
