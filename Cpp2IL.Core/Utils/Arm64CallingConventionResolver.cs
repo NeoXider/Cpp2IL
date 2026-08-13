@@ -1,6 +1,8 @@
 using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Utils;
 
@@ -40,42 +42,179 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
     protected override bool HiddenBufferConsumesArgumentSlot => false;
 
+    protected override int IntegerRegisterCount(ParameterAnalysisContext par)
+    {
+        TypeAnalysisContext type = par.ParameterType;
+        if (IsFloatingPoint(type) || TryGetHomogeneousFloatingAggregate(type, out _, out _))
+        {
+            return 0;
+        }
+
+        long size = TypeSizes.UnboxedSize(type, PtrSize);
+        return type.IsValueType && size is > 8 and <= 16 ? 2 : 1;
+    }
+
+    protected override int FloatingPointRegisterCount(ParameterAnalysisContext par)
+    {
+        TypeAnalysisContext type = par.ParameterType;
+        if (IsFloatingPoint(type))
+        {
+            return 1;
+        }
+
+        return TryGetHomogeneousFloatingAggregate(type, out _, out int memberCount) ? memberCount : 0;
+    }
+
+    protected override bool RequiresEvenIntegerRegister(ParameterAnalysisContext par)
+    {
+        TypeAnalysisContext type = par.ParameterType;
+        return type.IsValueType
+               && TypeSizes.UnboxedSize(type, PtrSize) is > 8 and <= 16
+               && NaturalAlignment(type) >= 16;
+    }
+
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx)
     {
-        var args = new List<IOperand>();
+        List<IOperand> args = new();
 
-        var integer = 0;
-        var floating = 0;
-        var stack = 0;
+        int integer = 0;
+        int floating = 0;
+        int stack = 0;
 
         void AddParameter(ParameterAnalysisContext? par)
         {
-            if (par != null && IsFloatingPoint(par))
+            int integerCount = par == null ? 1 : IntegerRegisterCount(par);
+            int floatingCount = par == null ? 0 : FloatingPointRegisterCount(par);
+
+            if (par != null && RequiresEvenIntegerRegister(par) && (integer & 1) != 0)
             {
-                if (floating < FloatRegisters.Length)
+                integer++;
+            }
+
+            if (floatingCount > 0)
+            {
+                if (floating + floatingCount <= FloatRegisters.Length)
                 {
-                    args.Add(new Register(null, FloatRegisters[floating++]));
+                    args.Add(new Register(null, FloatRegisters[floating]));
+                    floating += floatingCount;
                     return;
                 }
+
+                floating = FloatRegisters.Length;
             }
-            else if (integer < IntegerRegisters.Length)
+            else if (integer + integerCount <= IntegerRegisters.Length)
             {
-                args.Add(new Register(null, IntegerRegisters[integer++]));
+                args.Add(new Register(null, IntegerRegisters[integer]));
+                integer += integerCount;
                 return;
+            }
+            else
+            {
+                integer = IntegerRegisters.Length;
             }
 
             args.Add(new StackOffset(stack));
-            stack += PtrSize;
+            long size = par == null ? PtrSize : TypeSizes.UnboxedSize(par.ParameterType, PtrSize);
+            if (par != null && floatingCount == 0 && par.ParameterType.IsValueType && size > 16)
+            {
+                size = PtrSize;
+            }
+            stack += (int)System.Math.Max(PtrSize, (size + PtrSize - 1) & -PtrSize);
         }
 
         if (!ctx.IsStatic)
+        {
             AddParameter(null);
+        }
 
-        foreach (var par in ctx.Parameters)
+        foreach (ParameterAnalysisContext par in ctx.Parameters)
+        {
             AddParameter(par);
+        }
 
         AddParameter(null); // The MethodInfo argument
 
         return args.ToArray();
+    }
+
+    private static bool TryGetHomogeneousFloatingAggregate(TypeAnalysisContext type, out TypeAnalysisContext? elementType, out int memberCount)
+    {
+        elementType = null;
+        memberCount = 0;
+
+        if (!type.IsValueType || type.Type != Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE || IsFloatingPoint(type))
+        {
+            return false;
+        }
+
+        List<FieldAnalysisContext> fields = type.Fields.Where(field => !field.IsStatic).ToList();
+        if (fields.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (FieldAnalysisContext field in fields)
+        {
+            TypeAnalysisContext fieldType = field.FieldType;
+            TypeAnalysisContext? fieldElementType;
+            int fieldMemberCount;
+            if (IsFloatingPoint(fieldType))
+            {
+                fieldElementType = fieldType;
+                fieldMemberCount = 1;
+            }
+            else if (!TryGetHomogeneousFloatingAggregate(fieldType, out fieldElementType, out fieldMemberCount))
+            {
+                return false;
+            }
+
+            if (elementType != null && elementType != fieldElementType)
+            {
+                return false;
+            }
+
+            elementType = fieldElementType;
+            memberCount += fieldMemberCount;
+            if (memberCount > 4)
+            {
+                return false;
+            }
+        }
+
+        return memberCount > 0;
+    }
+
+    private static long NaturalAlignment(TypeAnalysisContext type)
+    {
+        if (!type.IsValueType)
+        {
+            return PtrSize;
+        }
+
+        FieldAnalysisContext? underlying = type.Fields.FirstOrDefault(field => !field.IsStatic);
+        if (type.IsEnumType && underlying != null)
+        {
+            return NaturalAlignment(underlying.FieldType);
+        }
+
+        long primitiveSize = TypeSizes.UnboxedSize(type, PtrSize);
+        if (type.Type != Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE)
+        {
+            return System.Math.Min(primitiveSize, 16);
+        }
+
+        if (type.Fields.All(field => field.IsStatic))
+        {
+            return System.Math.Min(primitiveSize, 16);
+        }
+
+        long alignment = 1;
+        foreach (FieldAnalysisContext field in type.Fields.Where(field => !field.IsStatic))
+        {
+            alignment = System.Math.Max(alignment, NaturalAlignment(field.FieldType));
+        }
+
+        uint packingSize = type.Definition?.PackingSize ?? 0;
+        return packingSize > 0 ? System.Math.Min(alignment, packingSize) : alignment;
     }
 }

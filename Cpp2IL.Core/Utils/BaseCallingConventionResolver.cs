@@ -12,6 +12,12 @@ public abstract class BaseCallingConventionResolver
 
     protected static bool IsFloatingPoint(ParameterAnalysisContext par) => IsFloatingPoint(par.ParameterType);
 
+    protected virtual int IntegerRegisterCount(ParameterAnalysisContext par) => IsFloatingPoint(par) ? 0 : 1;
+
+    protected virtual int FloatingPointRegisterCount(ParameterAnalysisContext par) => IsFloatingPoint(par) ? 1 : 0;
+
+    protected virtual bool RequiresEvenIntegerRegister(ParameterAnalysisContext par) => false;
+
     public abstract Register ReturnRegister(MethodAnalysisContext ctx);
 
     public abstract bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx);
@@ -66,14 +72,20 @@ public abstract class BaseCallingConventionResolver
         var (integerRegisters, floatRegisters) = RawRegisters(app);
         var argBase = ArgBase(call);
 
-        var slots = new List<(bool IsFloat, bool Emit)>();
+        List<(int IntegerCount, int FloatingCount, bool AlignIntegerToEven, bool Emit)> slots = new();
         if (ReturnsViaHiddenBuffer(resolved) && HiddenBufferConsumesArgumentSlot)
-            slots.Add((false, false));
+        {
+            slots.Add((1, 0, false, false));
+        }
         if (!resolved.IsStatic)
-            slots.Add((false, true));
-        foreach (var parameter in resolved.Parameters)
-            slots.Add((IsFloatingPoint(parameter), true));
-        slots.Add((false, true)); // the MethodInfo argument
+        {
+            slots.Add((1, 0, false, true));
+        }
+        foreach (ParameterAnalysisContext parameter in resolved.Parameters)
+        {
+            slots.Add((IntegerRegisterCount(parameter), FloatingPointRegisterCount(parameter), RequiresEvenIntegerRegister(parameter), true));
+        }
+        slots.Add((1, 0, false, true)); // the MethodInfo argument
 
         var operands = new List<IOperand>(argBase + slots.Count);
         for (var i = 0; i < argBase; i++)
@@ -83,21 +95,35 @@ public abstract class BaseCallingConventionResolver
         {
             for (var slot = 0; slot < slots.Count && slot < integerRegisters.Length; slot++)
                 if (slots[slot].Emit)
-                    operands.Add(call.Operands[argBase + (slots[slot].IsFloat ? integerRegisters.Length + slot : slot)]);
+                    operands.Add(call.Operands[argBase + (slots[slot].FloatingCount > 0 ? integerRegisters.Length + slot : slot)]);
         }
         else
         {
             // independent integer/float counters
             var (integer, floating) = (0, 0);
 
-            foreach (var (isFloat, emit) in slots)
+            foreach ((int integerCount, int floatingCount, bool alignIntegerToEven, bool emit) in slots)
             {
-                if (isFloat ? floating >= floatRegisters.Length : integer >= integerRegisters.Length)
-                    break;
+                if (alignIntegerToEven && (integer & 1) != 0)
+                {
+                    integer++;
+                }
 
-                var operand = call.Operands[argBase + (isFloat ? integerRegisters.Length + floating++ : integer++)];
+                if (floatingCount > 0 && floating + floatingCount > floatRegisters.Length
+                    || integerCount > 0 && integer + integerCount > integerRegisters.Length)
+                {
+                    break;
+                }
+
+                IOperand operand = floatingCount > 0
+                    ? call.Operands[argBase + integerRegisters.Length + floating]
+                    : call.Operands[argBase + integer];
+                floating += floatingCount;
+                integer += integerCount;
                 if (emit)
+                {
                     operands.Add(operand);
+                }
             }
         }
 
