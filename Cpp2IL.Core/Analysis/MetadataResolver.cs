@@ -432,6 +432,18 @@ public static class MetadataResolver
                 continue;
             }
 
+            // Component.GetComponent<T>() uses one shared native body without a MethodInfo
+            // argument. Its managed destination is the only call-site value that identifies T.
+            // Keep this recovery specific to that exact framework method; applying the same
+            // inference to arbitrary generic-sharing bodies is not proven safe.
+            if (TryResolveComponentGetComponentByReturnType(instruction, candidates) is { } genericMatch)
+            {
+                instruction.SetOperand(0, genericMatch);
+                genericMatch.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, genericMatch);
+                changed = true;
+                continue;
+            }
+
             if (GetReceiverInfo(instruction) is not { } receiver)
                 continue;
 
@@ -464,6 +476,65 @@ public static class MetadataResolver
 
         return changed;
     }
+
+    internal static MethodAnalysisContext? TryResolveComponentGetComponentByReturnType(
+        Instruction call,
+        IReadOnlyList<MethodAnalysisContext> candidates)
+    {
+        if (call.OpCode != OpCode.Call
+            || call.Destination is not LocalVariable { Type: { } resultType }
+            || candidates.Count < 2)
+            return null;
+
+        var sharedBase = BaseMethodOf(candidates[0]);
+        if (!IsComponentGetComponentDefinition(sharedBase))
+            return null;
+
+        var resultIsComponent = false;
+        for (var type = resultType; type != null; type = type.BaseType)
+        {
+            if (!IsSameType(type, sharedBase.DeclaringType!))
+                continue;
+
+            resultIsComponent = true;
+            break;
+        }
+
+        if (!resultIsComponent)
+            return null;
+
+        foreach (var candidate in candidates)
+            if (!ReferenceEquals(BaseMethodOf(candidate), sharedBase))
+                return null;
+
+        var matches = candidates.Where(candidate => IsSameType(candidate.ReturnType, resultType)).ToList();
+        if (matches.Count == 1)
+            return matches[0];
+
+        // Reference-type generic sharing often records only the open definition plus an Object
+        // representative, even though callers instantiate many different reference types. The
+        // destination can reconstruct an omitted instantiation only when the method has one generic
+        // parameter and returns that exact parameter. No other generic argument is then guessed.
+        if (matches.Count == 0
+            && sharedBase.DeclaringType?.GenericParameters.Count == 0
+            && sharedBase.GenericParameters is [{ } soleParameter]
+            && ReferenceEquals(sharedBase.ReturnType, soleParameter))
+            return sharedBase.MakeGenericInstanceMethod(resultType);
+
+        return null;
+    }
+
+    private static bool IsComponentGetComponentDefinition(MethodAnalysisContext method) =>
+        method is
+        {
+            Name: "GetComponent",
+            IsStatic: false,
+            DeclaringType.FullName: "UnityEngine.Component",
+            DeclaringType.DeclaringAssembly.Name: "UnityEngine.CoreModule",
+            Parameters.Count: 0,
+            GenericParameters: [{ } soleParameter]
+        }
+        && ReferenceEquals(method.ReturnType, soleParameter);
 
     private static bool AreInterchangeable(List<MethodAnalysisContext> candidates)
     {
