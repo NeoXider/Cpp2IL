@@ -172,16 +172,16 @@ public static class MetadataResolver
                 FieldAnalysisContext? field;
                 if (genericOwner != null && staticOwner == null)
                 {
-                    // metadata has all-0 offsets for generic definitions, so recompute layout
-                    // TODO support user-defined value types
-                    if (genericOwner.GenericArguments.Any(a => a.IsValueType))
-                        continue;
-
-                    field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner.GenericType, memory.Addend);
+                    // Metadata has all-0 offsets for generic definitions, so instantiate every
+                    // field type and recompute the closed layout. The calculator rejects any
+                    // inline value type whose exact size/alignment is unknown.
+                    field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner, memory.Addend);
                 }
                 else if (staticOwner == null && owner.GenericParameters.Count > 0)
                 {
-                    field = GenericInstanceFieldLayout.FindFieldAtOffset(owner, memory.Addend);
+                    // An open generic has no concrete field layout. Do not assume generic
+                    // parameters are pointer-sized: they may be instantiated with value types.
+                    field = null;
                 }
                 else
                 {

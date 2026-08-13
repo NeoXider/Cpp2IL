@@ -1,14 +1,24 @@
 using System.Linq;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
 //Resolves field offsets on generic types, which are all 0 in the metadata.
 public static class GenericInstanceFieldLayout
 {
-    public static FieldAnalysisContext? FindFieldAtOffset(TypeAnalysisContext definition, long targetOffset)
+    // Preserve the existing public entry point while making open-generic layout fail closed.
+    public static FieldAnalysisContext? FindFieldAtOffset(TypeAnalysisContext type, long targetOffset) =>
+        type is GenericInstanceTypeAnalysisContext instance ? FindFieldAtOffset(instance, targetOffset) : null;
+
+    public static FieldAnalysisContext? FindFieldAtOffset(GenericInstanceTypeAnalysisContext instance, long targetOffset)
     {
+        var definition = instance.GenericType;
         var pointerSize = definition.AppContext.Binary.PointerSizeBytes;
+
+        // A partial/malformed generic instance cannot instantiate every field type exactly.
+        if (instance.GenericArguments.Count != definition.GenericParameters.Count)
+            return null;
 
         // TODO Support anything outside the trivial case.
         for (var baseType = definition.BaseType; baseType != null; baseType = baseType.BaseType)
@@ -22,7 +32,8 @@ public static class GenericInstanceFieldLayout
             if (field.IsStatic)
                 continue;
 
-            if (GetSizeAndAlignment(field.FieldType, pointerSize) is not var (size, alignment))
+            var concreteFieldType = GenericInstantiation.Instantiate(field.FieldType, instance.GenericArguments, []);
+            if (GetSizeAndAlignment(concreteFieldType, pointerSize) is not var (size, alignment))
                 return null;
 
             offset = (offset + alignment - 1) & ~(alignment - 1);
