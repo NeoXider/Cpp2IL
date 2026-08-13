@@ -155,6 +155,18 @@ public static class MetadataResolver
                 // check if static field access
                 var staticOwner = (local.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
                 var owner = staticOwner ?? local.Type;
+
+                // A managed byref to a value type points directly at the unboxed value. LibCpp2IL
+                // already removes the Il2CppObject header from value-type field offsets, so
+                // [refStruct + fieldOffset] has exactly the same offset domain as the referent's
+                // fields. A byref to a reference type is deliberately excluded: it points at the
+                // object-reference slot and must first be dereferenced before object fields can be
+                // addressed.
+                if (owner is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } referent })
+                    owner = referent;
+                else if (owner is ByRefTypeAnalysisContext)
+                    continue;
+
                 var genericOwner = owner as GenericInstanceTypeAnalysisContext;
 
                 FieldAnalysisContext? field;
