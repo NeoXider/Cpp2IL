@@ -62,12 +62,16 @@ public abstract class BaseKeyFunctionAddresses
         _appContext.LibCpp2IlContext.ReflectionCache;
 
     private readonly Dictionary<string, ulong> resolvedAddressMap = [];
-    private readonly HashSet<ulong> resolvedAddressSet = [];
+    private readonly Dictionary<ulong, string> resolvedNameByAddress = [];
+    private readonly List<KeyValuePair<string, ulong>> validatedAliases = [];
 
     public bool IsKeyFunctionAddress(ulong address)
     {
-        return address != 0 && resolvedAddressSet.Contains(address);
+        return address != 0 && resolvedNameByAddress.ContainsKey(address);
     }
+
+    public bool TryGetKeyFunctionName(ulong address, [NotNullWhen(true)] out string? name) =>
+        resolvedNameByAddress.TryGetValue(address, out name);
 
     private void FindExport(string name, out ulong ptr)
     {
@@ -80,6 +84,7 @@ public abstract class BaseKeyFunctionAddresses
     public virtual void Find(ApplicationAnalysisContext applicationAnalysisContext)
     {
         _appContext = applicationAnalysisContext;
+        validatedAliases.Clear();
         Init(applicationAnalysisContext);
 
         //Try to find System.Exception (should always be there)
@@ -124,6 +129,7 @@ public abstract class BaseKeyFunctionAddresses
         AttemptInstructionAnalysisToFillGaps();
 
         FindThunks();
+        FindInstructionSetSpecificAliases();
         InitializeResolvedAddresses();
     }
 
@@ -165,6 +171,21 @@ public abstract class BaseKeyFunctionAddresses
 
     protected virtual void AttemptInstructionAnalysisToFillGaps()
     {
+    }
+
+    /// <summary>
+    /// Allows an instruction-set-specific implementation to register additional addresses which have
+    /// exactly the same calling convention and behavior as a resolved key function. Implementations
+    /// must not register wrappers which modify arguments, memory or control flow before dispatching.
+    /// </summary>
+    protected virtual void FindInstructionSetSpecificAliases()
+    {
+    }
+
+    protected void RegisterValidatedAlias(string semanticName, ulong address)
+    {
+        if (address != 0)
+            validatedAliases.Add(new(semanticName, address));
     }
 
     private void FindThunks()
@@ -342,7 +363,7 @@ public abstract class BaseKeyFunctionAddresses
     private void InitializeResolvedAddresses()
     {
         resolvedAddressMap.Clear();
-        resolvedAddressSet.Clear();
+        resolvedNameByAddress.Clear();
 
         AddResolved(il2cpp_codegen_initialize_method);
         AddResolved(il2cpp_codegen_initialize_runtime_metadata);
@@ -384,10 +405,29 @@ public abstract class BaseKeyFunctionAddresses
 
         AddResolved(AddrPInvokeLookup);
 
+        foreach (var alias in validatedAliases)
+            AddAddressSemantic(alias.Value, alias.Key, warnOnConflict: true);
+
         void AddResolved(ulong address, [CallerArgumentExpression(nameof(address))] string name = "")
         {
-            resolvedAddressSet.Add(address);
             resolvedAddressMap[name] = address;
+            AddAddressSemantic(address, name, warnOnConflict: false);
+        }
+
+        void AddAddressSemantic(ulong address, string name, bool warnOnConflict)
+        {
+            if (address == 0)
+                return;
+
+            if (resolvedNameByAddress.TryGetValue(address, out var existing))
+            {
+                if (warnOnConflict && existing != name)
+                    Logger.WarnNewline($"Key function address 0x{address:X} was identified as both {existing} and {name}; keeping {existing}.");
+
+                return;
+            }
+
+            resolvedNameByAddress[address] = name;
         }
     }
 }

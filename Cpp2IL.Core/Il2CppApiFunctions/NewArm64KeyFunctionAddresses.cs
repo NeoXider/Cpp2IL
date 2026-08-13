@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Disarm;
@@ -11,6 +12,7 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
 {
     private const int MaxWriteBarrierInstructions = 24;
     private const int MaxWriteBarrierThunkDepth = 4;
+    private const int MaxKeyFunctionThunkDepth = 4;
 
     private List<Arm64Instruction>? _cachedDisassembledBytes;
 
@@ -33,9 +35,12 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
             .Select(i => i.BranchTarget)
     ];
 
-    private bool IsFunctionStart(List<Arm64Instruction> disassembly, int index)
+    private bool IsFunctionStart(IReadOnlyList<Arm64Instruction> disassembly, int index) =>
+        IsFunctionStart(disassembly, index, CallTargets);
+
+    internal static bool IsFunctionStart(IReadOnlyList<Arm64Instruction> disassembly, int index, ISet<ulong> callTargets)
     {
-        if (CallTargets.Contains(disassembly[index].Address))
+        if (callTargets.Contains(disassembly[index].Address))
             return true;
 
         if (index == 0)
@@ -89,32 +94,137 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
 
     protected override ulong GetObjectIsInstFromSystemType()
     {
-        Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
-        var typeIsInstanceOfType = ReflectionCache.GetType("Type", "System")?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
+        Logger.Verbose("\tTrying to use System.RuntimeTypeHandle::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
+        var typeIsInstanceOfType = ReflectionCache.GetType("RuntimeTypeHandle", "System")?.Methods?
+            .FirstOrDefault(m => m.Name == "IsInstanceOfType" && m.Parameters?.Length == 2);
         if (typeIsInstanceOfType == null)
         {
             Logger.VerboseNewline("Type or method not found, aborting.");
             return 0;
         }
 
-        //IsInstanceOfType is a very simple ICall, that looks like this:
-        //  Il2CppClass* klass = vm::Class::FromIl2CppType(type->type.type);
-        //  return il2cpp::vm::Object::IsInst(obj, klass) != NULL;
-        //The last call is to Object::IsInst
-
         Logger.Verbose($"IsInstanceOfType found at 0x{typeIsInstanceOfType.MethodPointer:X}...");
-        var instructions = NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(_appContext.Binary, typeIsInstanceOfType.MethodPointer, false);
 
-        var lastCall = instructions.LastOrDefault(i => i.Mnemonic == Arm64Mnemonic.BL);
-
-        if (lastCall.Mnemonic == Arm64Mnemonic.INVALID)
+        // RuntimeTypeHandle.IsInstanceOfType converts the RuntimeType to an Il2CppClass, calls
+        // Object::IsInst and converts the returned object pointer to bool. Requiring the pointer-to-bool
+        // tail prevents the Unity 6 System.Type virtual-dispatch body from misidentifying class-init.
+        // The managed declaration itself can be a pure one-instruction B thunk, so follow only that
+        // exact shape before inspecting the implementation body.
+        var target = FindPointerToBooleanCallTargetThroughPureBranchThunks(
+            typeIsInstanceOfType.MethodPointer,
+            address => NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(_appContext.Binary, address, false),
+            MaxKeyFunctionThunkDepth);
+        if (target == 0)
         {
             Logger.VerboseNewline("Method does not match expected signature. Aborting.");
             return 0;
         }
 
-        Logger.VerboseNewline($"Success. IsInst found at 0x{lastCall.BranchTarget:X}");
-        return lastCall.BranchTarget;
+        Logger.VerboseNewline($"Success. IsInst found at 0x{target:X}");
+        return target;
+    }
+
+    internal static ulong FindPointerToBooleanCallTargetThroughPureBranchThunks(
+        ulong methodAddress,
+        Func<ulong, IReadOnlyList<Arm64Instruction>> bodyProvider,
+        int maxDepth)
+    {
+        var visited = new HashSet<ulong>();
+
+        for (var depth = 0; depth <= maxDepth && visited.Add(methodAddress); depth++)
+        {
+            var instructions = bodyProvider(methodAddress);
+            if (FindPointerToBooleanCallTarget(instructions) is not 0 and var target)
+                return target;
+
+            if (instructions.Count != 1
+                || instructions[0].Mnemonic != Arm64Mnemonic.B
+                || instructions[0].MnemonicConditionCode is not (Arm64ConditionCode.NONE or Arm64ConditionCode.AL))
+                return 0;
+
+            methodAddress = instructions[0].BranchTarget;
+        }
+
+        return 0;
+    }
+
+    internal static ulong FindPointerToBooleanCallTarget(IReadOnlyList<Arm64Instruction> instructions)
+    {
+        var matches = new List<ulong>();
+
+        for (var index = 0; index + 2 < instructions.Count; index++)
+        {
+            var call = instructions[index];
+            var compare = instructions[index + 1];
+            var set = instructions[index + 2];
+
+            if (call.Mnemonic != Arm64Mnemonic.BL
+                || compare.Mnemonic != Arm64Mnemonic.CMP
+                || compare.Op0Reg is not (Arm64Register.X0 or Arm64Register.W0)
+                || compare.Op1Kind != Arm64OperandKind.Immediate
+                || compare.Op1Imm != 0
+                || set.Mnemonic != Arm64Mnemonic.CSET
+                || set.Op0Reg != Arm64Register.W0
+                || set.FinalOpConditionCode != Arm64ConditionCode.NE)
+                continue;
+
+            matches.Add(call.BranchTarget);
+        }
+
+        return matches.Count == 1 ? matches[0] : 0;
+    }
+
+    protected override void FindInstructionSetSpecificAliases()
+    {
+        var disassembly = DisassembleTextSection();
+
+        RegisterPureBranchAliases(disassembly, il2cpp_vm_object_box, nameof(il2cpp_vm_object_box));
+        RegisterPureBranchAliases(disassembly, il2cpp_vm_object_unbox, nameof(il2cpp_vm_object_unbox));
+        RegisterPureBranchAliases(disassembly, il2cpp_vm_object_is_inst, nameof(il2cpp_vm_object_is_inst));
+    }
+
+    private void RegisterPureBranchAliases(IReadOnlyList<Arm64Instruction> disassembly, ulong canonicalAddress, string semanticName)
+    {
+        if (canonicalAddress == 0)
+            return;
+
+        foreach (var alias in CollectPureBranchThunkAliases(disassembly, canonicalAddress, CallTargets, MaxKeyFunctionThunkDepth))
+            RegisterValidatedAlias(semanticName, alias);
+    }
+
+    internal static IReadOnlyCollection<ulong> CollectPureBranchThunkAliases(
+        IReadOnlyList<Arm64Instruction> disassembly,
+        ulong canonicalAddress,
+        ISet<ulong> callTargets,
+        int maxDepth)
+    {
+        var aliases = new HashSet<ulong>();
+        var frontier = new List<ulong> { canonicalAddress };
+
+        for (var depth = 0; depth < maxDepth && frontier.Count > 0; depth++)
+        {
+            var next = new List<ulong>();
+
+            foreach (var target in frontier)
+            {
+                for (var index = 0; index < disassembly.Count; index++)
+                {
+                    var instruction = disassembly[index];
+                    if (instruction.Mnemonic != Arm64Mnemonic.B
+                        || instruction.MnemonicConditionCode is not (Arm64ConditionCode.NONE or Arm64ConditionCode.AL)
+                        || instruction.BranchTarget != target
+                        || !IsFunctionStart(disassembly, index, callTargets)
+                        || !aliases.Add(instruction.Address))
+                        continue;
+
+                    next.Add(instruction.Address);
+                }
+            }
+
+            frontier = next;
+        }
+
+        return aliases;
     }
 
     protected override ulong GetWriteBarrier()

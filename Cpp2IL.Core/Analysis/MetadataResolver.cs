@@ -804,9 +804,7 @@ public static class MetadataResolver
         }
         else
         {
-            var pairs = kFA.Pairs.ToList();
-            var key = pairs.FirstOrDefault(pair => pair.Value == target).Key;
-            if (key == null)
+            if (!kFA.TryGetKeyFunctionName(target, out var key))
                 return;
             method = key;
         }

@@ -81,12 +81,25 @@ public static class KeyFunctionRecovery
     private static void RewriteBox(Instruction instruction)
     {
         // function name, result, class, address of value.
-        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext boxedType, var value, ..])
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, var classOperand, var value, ..])
+            return;
+
+        var boxedType = classOperand as TypeAnalysisContext ?? BoxedValueType(value);
+        if (boxedType == null || !boxedType.IsValueType)
             return;
 
         instruction.OpCode = OpCode.Box;
         instruction.SetOperands(result, boxedType, value);
     }
+
+    private static TypeAnalysisContext? BoxedValueType(IOperand operand) =>
+        operand switch
+        {
+            AddressOf { Target: LocalVariable { Type: { } type } } => type,
+            AddressOf { Target: FieldReference field } => field.Field.FieldType,
+            AddressOf { Target: ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } } => array.ElementType,
+            _ => null,
+        };
 
     private static void RewriteTypeObject(Instruction instruction)
     {
