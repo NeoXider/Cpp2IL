@@ -30,11 +30,22 @@ public static class DelegateInvokeRecovery
             if (memory.Base is not LocalVariable delegateLocal || delegateLocal.Type is not { IsDelegate: true } delegateType)
                 continue;
 
-            if (delegateType.Methods.FirstOrDefault(m => m.Name == "Invoke") is not { } invoke)
+            if (ResolveInvoke(delegateType) is not { } invoke)
                 continue;
 
             RewriteAsInvoke(instruction, delegateLocal, invoke);
         }
+    }
+
+    private static MethodAnalysisContext? ResolveInvoke(TypeAnalysisContext delegateType)
+    {
+        if (delegateType is not GenericInstanceTypeAnalysisContext genericInstance)
+            return delegateType.Methods.FirstOrDefault(m => m.Name == "Invoke");
+
+        var baseInvoke = genericInstance.GenericType.Methods.FirstOrDefault(m => m.Name == "Invoke");
+        return baseInvoke == null
+            ? null
+            : new ConcreteGenericMethodAnalysisContext(baseInvoke, genericInstance.GenericArguments, []);
     }
 
     // The address being called, whether it is still a separate load or has been inlined

@@ -42,6 +42,11 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
 
     public sealed override bool IsValueType => GenericType.IsValueType; //We don't set a definition so the default implementation cannot determine if we're a value type or not. 
 
+    // Generic instances do not carry their own type definition or base type. Delegate
+    // identity therefore has to come from the generic type definition (Action<T>,
+    // Func<T, TResult>, or a user-defined generic delegate).
+    public sealed override bool IsDelegate => GenericType.IsDelegate;
+
     // instances being constructed on the current thread, keyed by their cache identity (see GetOrCreate for why)
     [ThreadStatic] private static Dictionary<(ApplicationAnalysisContext, Il2CppType), GenericInstanceTypeAnalysisContext>? _underConstruction;
 
