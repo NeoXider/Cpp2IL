@@ -460,6 +460,12 @@ public static class InterfaceDispatchRecovery
                 case AddressOf { Target: LocalVariable addressed }:
                     yield return addressed;
                     break;
+                case FieldReference field:
+                    yield return field.Local;
+                    break;
+                case AddressOf { Target: FieldReference field }:
+                    yield return field.Local;
+                    break;
                 case MemoryOperand memory:
                     if (memory.Base is LocalVariable baseLocal)
                         yield return baseLocal;

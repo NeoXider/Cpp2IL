@@ -155,6 +155,9 @@ public static class EqualityBranchInverter
                 case AddressOf { Target: LocalVariable addressed }:
                     yield return addressed;
                     break;
+                case AddressOf { Target: FieldReference field }:
+                    yield return field.Local;
+                    break;
             }
         }
     }

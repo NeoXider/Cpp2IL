@@ -96,6 +96,9 @@ public static class IlGenerator
             if (operand is AddressOf { Target: LocalVariable addressed })
                 local = addressed;
 
+            if (operand is AddressOf { Target: FieldReference addressedField })
+                local = addressedField.Local;
+
             if (local != null && !context.Locals.Contains(local))
                 context.Locals.Add(local);
         }
@@ -290,11 +293,7 @@ public static class IlGenerator
             case OpCode.Move:
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
-                    if (!field.Field.IsStatic)
-                        LoadLocal(field.Local, method, locals);
-
-                    LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
-                    instructions.Add(field.Field.IsStatic ? CilOpCodes.Stsfld : CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
+                    StoreField(field, instruction.Operands[1], method, locals, writeLine);
                     break;
                 }
 
@@ -669,6 +668,15 @@ public static class IlGenerator
             case AddressOf { Target: LocalVariable addressed }:
                 instructions.Add(CilOpCodes.Ldloca, locals[addressed]);
                 break;
+            case AddressOf { Target: FieldReference addressedField }:
+                if (addressedField.FieldPath.Count == 1 && addressedField.IsStatic)
+                    instructions.Add(CilOpCodes.Ldsflda, addressedField.Field.ToFieldDescriptor());
+                else
+                {
+                    LoadFieldOwner(addressedField, method, locals);
+                    instructions.Add(CilOpCodes.Ldflda, addressedField.Field.ToFieldDescriptor());
+                }
+                break;
             case AddressOf { Target: ArrayAccess elementAddress }:
                 LoadLocal(elementAddress.Array, method, locals);
                 LoadOperand(elementAddress.Index, method, locals, writeLine);
@@ -682,14 +690,13 @@ public static class IlGenerator
                     ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;
             case FieldReference field:
-                if (field.Field.IsStatic)
-                {
+                if (field.FieldPath.Count == 1 && field.IsStatic)
                     instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
-                    break;
+                else
+                {
+                    LoadFieldOwner(field, method, locals);
+                    instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 }
-
-                LoadLocal(field.Local, method, locals);
-                instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 break;
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
@@ -873,7 +880,7 @@ public static class IlGenerator
             case FieldReference field:
                 var fieldDescriptor = field.Field.ToFieldDescriptor();
 
-                if (field.Field.IsStatic)
+                if (field.FieldPath.Count == 1 && field.IsStatic)
                 {
                     instructions.Add(CilOpCodes.Stsfld, fieldDescriptor);
                     break;
@@ -885,7 +892,7 @@ public static class IlGenerator
                 method.CilMethodBody!.LocalVariables.Add(scratch);
 
                 instructions.Add(CilOpCodes.Stloc, scratch);
-                LoadLocal(field.Local, method, locals);
+                LoadFieldOwner(field, method, locals);
                 instructions.Add(CilOpCodes.Ldloc, scratch);
                 instructions.Add(CilOpCodes.Stfld, fieldDescriptor);
                 break;
@@ -920,5 +927,52 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Pop);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Leaves the object or managed pointer which owns the leaf field on the evaluation stack.
+    /// Intermediate value-type fields are addressed rather than copied so nested stores and addresses
+    /// update the original embedded struct.
+    /// </summary>
+    private static void LoadFieldOwner(FieldReference field, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        var root = field.RootField;
+
+        if (field.FieldPath.Count == 1)
+        {
+            if (!field.IsStatic)
+                LoadLocal(field.Local, method, locals);
+            return;
+        }
+
+        if (field.IsStatic)
+            instructions.Add(CilOpCodes.Ldsflda, root.ToFieldDescriptor());
+        else
+        {
+            LoadLocal(field.Local, method, locals);
+            instructions.Add(CilOpCodes.Ldflda, root.ToFieldDescriptor());
+        }
+
+        for (var i = 1; i < field.FieldPath.Count - 1; i++)
+            instructions.Add(CilOpCodes.Ldflda, field.FieldPath[i].ToFieldDescriptor());
+    }
+
+    private static void StoreField(FieldReference field, IOperand value, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+
+        if (field.FieldPath.Count == 1 && field.IsStatic)
+        {
+            LoadOperand(value, method, locals, writeLine, field.Field.FieldType);
+            instructions.Add(CilOpCodes.Stsfld, field.Field.ToFieldDescriptor());
+            return;
+        }
+
+        LoadFieldOwner(field, method, locals);
+        LoadOperand(value, method, locals, writeLine, field.Field.FieldType);
+        instructions.Add(CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
     }
 }

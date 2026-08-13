@@ -139,8 +139,10 @@ public static class MetadataResolver
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
                 var operand = instruction.Operands[i];
+                var addressOf = operand as AddressOf;
+                var memoryOperand = addressOf?.Target ?? operand;
 
-                if (operand is not MemoryOperand memory)
+                if (memoryOperand is not MemoryOperand memory)
                     continue;
 
                 // Has to be [base (local) + addend (field offset)]
@@ -180,19 +182,130 @@ public static class MetadataResolver
                             && f.BackingData?.FieldOffset == memory.Addend);
                 }
 
-                if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
+                IReadOnlyList<FieldAnalysisContext>? fieldPath = field == null
+                    ? TryResolveNestedFieldPath(genericOwner?.GenericType ?? owner, staticOwner != null, memory.Addend)
+                    : [field];
+
+                if (fieldPath == null)
                     continue;
 
                 // make sure we have a full GIT for field access. open type is bad.
                 if (genericOwner != null)
-                    field = new ConcreteGenericFieldAnalysisContext(field, genericOwner);
+                {
+                    // Nested generic layouts still need a real layout calculator. Keep the old exact-field
+                    // behaviour, but do not guess a path through an open generic value type.
+                    if (fieldPath.Count != 1)
+                        continue;
 
-                instruction.SetOperand(i, new FieldReference(field, local, (int)memory.Addend));
+                    fieldPath = [new ConcreteGenericFieldAnalysisContext(fieldPath[0], genericOwner)];
+                }
+
+                var fieldReference = new FieldReference(fieldPath, local, (int)memory.Addend);
+                if (addressOf != null)
+                {
+                    addressOf.Target = fieldReference;
+                    instruction.SetOperand(i, addressOf);
+                }
+                else
+                    instruction.SetOperand(i, fieldReference);
                 changed = true;
             }
         }
 
         return changed;
+    }
+
+    /// <summary>
+    /// Resolves an absolute native offset into a path through one or more embedded value-type fields.
+    /// Exact top-level matches are handled by the caller; this routine intentionally refuses reference
+    /// fields, enums, open generic layouts, ambiguous paths, and offsets that cross the next sibling field.
+    /// </summary>
+    private static IReadOnlyList<FieldAnalysisContext>? TryResolveNestedFieldPath(TypeAnalysisContext owner, bool isStatic, long targetOffset)
+    {
+        var candidates = StorageFields(owner, isStatic).ToList();
+        var matches = new List<IReadOnlyList<FieldAnalysisContext>>();
+
+        foreach (var root in candidates)
+        {
+            var rootOffset = root.Offset;
+            if (rootOffset < 0 || rootOffset >= targetOffset || !CanContainNestedFields(root.FieldType))
+                continue;
+
+            // Without a native size for every arbitrary struct, the next sibling is the safest upper
+            // bound available. This prevents a preceding struct from claiming bytes belonging to it.
+            var nextSiblingOffset = candidates
+                .Where(f => f.Offset > rootOffset)
+                .Select(f => (long)f.Offset)
+                .DefaultIfEmpty(long.MaxValue)
+                .Min();
+            if (targetOffset >= nextSiblingOffset)
+                continue;
+
+            var visited = new HashSet<TypeAnalysisContext>();
+            if (TryResolveValueTypePath(root.FieldType, targetOffset - rootOffset, visited, 0) is { } nested)
+                matches.Add(new[] { root }.Concat(nested).ToArray());
+        }
+
+        return matches.Count == 1 ? matches[0] : null;
+    }
+
+    private static IReadOnlyList<FieldAnalysisContext>? TryResolveValueTypePath(
+        TypeAnalysisContext owner,
+        long targetOffset,
+        HashSet<TypeAnalysisContext> visited,
+        int depth)
+    {
+        const int maxDepth = 16;
+        if (depth >= maxDepth || !visited.Add(owner))
+            return null;
+
+        try
+        {
+            var fields = StorageFields(owner, false).ToList();
+            var exact = fields.Where(f => f.Offset == targetOffset).ToList();
+            if (exact.Count == 1)
+                return [exact[0]];
+            if (exact.Count > 1)
+                return null;
+
+            var matches = new List<IReadOnlyList<FieldAnalysisContext>>();
+            foreach (var field in fields)
+            {
+                var fieldOffset = field.Offset;
+                if (fieldOffset < 0 || fieldOffset >= targetOffset || !CanContainNestedFields(field.FieldType))
+                    continue;
+
+                var nextSiblingOffset = fields
+                    .Where(f => f.Offset > fieldOffset)
+                    .Select(f => (long)f.Offset)
+                    .DefaultIfEmpty(long.MaxValue)
+                    .Min();
+                if (targetOffset >= nextSiblingOffset)
+                    continue;
+
+                if (TryResolveValueTypePath(field.FieldType, targetOffset - fieldOffset, visited, depth + 1) is { } nested)
+                    matches.Add(new[] { field }.Concat(nested).ToArray());
+            }
+
+            return matches.Count == 1 ? matches[0] : null;
+        }
+        finally
+        {
+            visited.Remove(owner);
+        }
+    }
+
+    private static bool CanContainNestedFields(TypeAnalysisContext type) =>
+        type.IsValueType && !type.IsEnumType && type is not GenericInstanceTypeAnalysisContext;
+
+    private static IEnumerable<FieldAnalysisContext> StorageFields(TypeAnalysisContext owner, bool isStatic)
+    {
+        for (var candidateOwner = owner; candidateOwner != null; candidateOwner = candidateOwner.BaseType)
+            foreach (var field in candidateOwner.Fields)
+                if (field.IsStatic == isStatic
+                    && (field.Attributes & FieldAttributes.Literal) == 0
+                    && field.Offset >= 0)
+                    yield return field;
     }
 
     private static void ResolveCalls(MethodAnalysisContext method)
@@ -307,7 +420,7 @@ public static class MetadataResolver
                 continue;
             }
 
-            if (GetReceiver(instruction) is not { Type: { } receiverType } receiver)
+            if (GetReceiverInfo(instruction) is not { } receiver)
                 continue;
 
             // Prefer picking base ctor if we are a ctor
@@ -316,7 +429,7 @@ public static class MetadataResolver
             // Handle methods with shared bodies
             var match = default(MethodAnalysisContext);
 
-            for (var type = receiverType; type != null && match == null; type = type.BaseType)
+            for (var type = receiver.Type; type != null && match == null; type = type.BaseType)
             {
                 var matches = candidates.Where(c => !c.IsStatic && IsSameType(c.DeclaringType, type)).ToList();
 
@@ -381,6 +494,22 @@ public static class MetadataResolver
                 _ => null
             }
             : null;
+    }
+
+    private static (TypeAnalysisContext Type, bool IsThis)? GetReceiverInfo(Instruction call)
+    {
+        var index = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (index >= call.Operands.Count)
+            return null;
+
+        return call.Operands[index] switch
+        {
+            LocalVariable { Type: { } type } local => (type, local.IsThis),
+            AddressOf { Target: LocalVariable { Type: { } type } local } => (type, local.IsThis),
+            FieldReference field => (field.Field.FieldType, false),
+            AddressOf { Target: FieldReference field } => (field.Field.FieldType, false),
+            _ => null,
+        };
     }
 
     // Concrete generic method contexts build their declaring type fresh rather than via the

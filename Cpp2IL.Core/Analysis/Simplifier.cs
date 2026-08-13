@@ -261,6 +261,12 @@ public static class Simplifier
                         {
                             field.Local = fieldReplacement;
                         }
+                        else if (operand is AddressOf { Target: FieldReference addressedField }
+                                 && replacement is LocalVariable addressedFieldReplacement
+                                 && addressedField.Local == local)
+                        {
+                            addressedField.Local = addressedFieldReplacement;
+                        }
                     }
                 }
 
@@ -333,6 +339,12 @@ public static class Simplifier
                         }
 
                         if (operand is AddressOf { Target: LocalVariable addressed } && addressed == local)
+                        {
+                            usedByMemory = true;
+                            return true;
+                        }
+
+                        if (operand is AddressOf { Target: FieldReference addressedField } && addressedField.Local == local)
                         {
                             usedByMemory = true;
                             return true;
