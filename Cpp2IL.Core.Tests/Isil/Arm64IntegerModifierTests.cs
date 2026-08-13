@@ -70,4 +70,22 @@ public class Arm64IntegerModifierTests
         Assert.That(add.IntegerSource2Modifier,
             Is.EqualTo(new IntegerSourceModifier(IntegerExtendKind.SignExtend32, 4)));
     }
+
+    [Test]
+    public void BranchRegisterPreservesIndirectTailDispatchAndRawArm64Payload()
+    {
+        // BR X9 -- the terminal ARM64 form used by virtual/delegate tail dispatch.
+        var instruction = Disassembler.Disassemble(
+            Convert.FromHexString("20011FD6"), 0,
+            new Disassembler.Options(true, true, false)).Single();
+
+        var instructionSet = new NewArmV8InstructionSet();
+        var converted = instructionSet.GetIsilFromInstruction(instruction, _context);
+
+        Assert.That(converted, Has.Count.EqualTo(1));
+        Assert.That(converted[0].OpCode, Is.EqualTo(OpCode.IndirectJump));
+        Assert.That(converted[0].Operands[0], Is.EqualTo(new Register(null, "X9")));
+        Assert.That(instructionSet.CallingConventionResolver!
+            .HasRawArgumentLayout(converted[0], _context.AppContext), Is.True);
+    }
 }

@@ -710,40 +710,80 @@ public static class MetadataResolver
                 loads[destination] = load;
         }
 
-        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        foreach (var block in method.ControlFlowGraph.Blocks.ToList())
         {
-            if (instruction.OpCode != OpCode.IndirectCall)
-                continue;
-
-            if (SlotLoad(instruction.Operands[0]) is not { } target
-                || target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
-                continue;
-
-            var offset = target.Addend - vtableOffset;
-            if (offset < 0 || offset % invokeDataSize != 0)
-                continue;
-
-            var slot = (int)(offset / invokeDataSize);
-            if (ResolveVTableSlot(method.AppContext, receiverType, slot) is not { } resolved)
-                continue;
-
-            var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
-
-            instruction.OpCode = OpCode.Call; // same operand layout as IndirectCall, and we've resolved it now
-            instruction.SetOperand(0, resolved);
-            resolved.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, resolved);
-
-            // the MethodInfo field is also the same method, name it, for cleanliness and so it can
-            // serve as a hidden final parameter if needed
-            for (var i = 1; i < instruction.Operands.Count && assembly != null; i++)
+            foreach (var instruction in block.Instructions.ToList())
             {
-                if (SlotLoad(instruction.Operands[i]) is { } methodInfoLoad
-                    && ReferenceEquals(methodInfoLoad.Base, klassLocal)
-                    && methodInfoLoad.Addend == target.Addend + pointerSize)
-                    instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
-            }
+                if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
+                    continue;
 
-            changed = true;
+                var isTailCall = instruction.OpCode == OpCode.IndirectJump;
+                if (isTailCall && !ReferenceEquals(block.Instructions[^1], instruction))
+                    continue;
+
+                if (SlotLoad(instruction.Operands[0]) is not { } target
+                    || target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
+                    continue;
+
+                var offset = target.Addend - vtableOffset;
+                if (offset < 0 || offset % invokeDataSize != 0)
+                    continue;
+
+                var slot = (int)(offset / invokeDataSize);
+                if (ResolveVTableSlot(method.AppContext, receiverType, slot) is not { } resolved)
+                    continue;
+
+                var callingConventions = resolved.AppContext.InstructionSet.CallingConventionResolver;
+                if (isTailCall
+                    && (callingConventions == null
+                        || !TailReturnTypesMatch(method, resolved)
+                        || !callingConventions.HasRawArgumentLayout(instruction, resolved.AppContext)))
+                    continue;
+
+                var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
+
+                if (isTailCall)
+                {
+                    // ARM64 BR uses the same raw register payload as BLR, but the lifter's operand 1
+                    // is only a placeholder use of X0. Materialize the managed result explicitly,
+                    // then return it after the recovered virtual call.
+                    var operands = new List<IOperand> { resolved };
+                    if (!resolved.IsVoid)
+                        operands.Add(new LocalVariable("virtualTailCallResult", callingConventions!.ReturnRegister(resolved)));
+
+                    operands.AddRange(instruction.Operands.Skip(2));
+                    instruction.SetOperands(operands);
+                    instruction.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
+                }
+                else
+                {
+                    instruction.OpCode = OpCode.Call; // same operand layout as IndirectCall
+                    instruction.SetOperand(0, resolved);
+                }
+
+                callingConventions?.RemapRawArguments(instruction, resolved);
+
+                // the MethodInfo field is also the same method, name it, for cleanliness and so it can
+                // serve as a hidden final parameter if needed
+                for (var i = 1; i < instruction.Operands.Count && assembly != null; i++)
+                {
+                    if (SlotLoad(instruction.Operands[i]) is { } methodInfoLoad
+                        && ReferenceEquals(methodInfoLoad.Base, klassLocal)
+                        && methodInfoLoad.Addend == target.Addend + pointerSize)
+                        instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
+                }
+
+                if (isTailCall)
+                {
+                    var returnOperands = resolved.IsVoid
+                        ? new List<IOperand>()
+                        : [instruction.Operands[1]];
+                    block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
+                    block.CalculateBlockType();
+                }
+
+                changed = true;
+            }
         }
 
         return changed;
@@ -755,6 +795,10 @@ public static class MetadataResolver
             _ => null
         };
     }
+
+    private static bool TailReturnTypesMatch(MethodAnalysisContext caller, MethodAnalysisContext callee)
+        => caller.IsVoid == callee.IsVoid
+           && (caller.IsVoid || IsSameType(caller.ReturnType, callee.ReturnType));
 
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
     {
