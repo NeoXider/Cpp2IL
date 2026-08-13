@@ -434,6 +434,9 @@ public static class LocalVariables
                     or OpCode.ShiftLeft or OpCode.ShiftRight:
                     changed |= PropagateIntegerResult(instruction, method);
                     break;
+                case OpCode.FloatAbs or OpCode.FloatMaxNumber:
+                    changed |= PropagateFloatIntrinsic(instruction, method);
+                    break;
             }
         }
 
@@ -509,6 +512,29 @@ public static class LocalVariables
             LocalVariable { Type: { FullName: "System.Double" } @double } => @double,
             _ => null,
         };
+
+    private static bool PropagateFloatIntrinsic(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.Operands[^1] is not Immediate widthOperand)
+            return false;
+
+        var type = widthOperand.Value switch
+        {
+            32 => method.AppContext.SystemTypes.SystemSingleType,
+            64 => method.AppContext.SystemTypes.SystemDoubleType,
+            _ => null,
+        };
+
+        if (type == null)
+            return false;
+
+        var changed = false;
+        for (var i = 0; i < instruction.Operands.Count - 1; i++)
+            if (instruction.Operands[i] is LocalVariable local)
+                changed |= SetTypeIfUnknown(local, type);
+
+        return changed;
+    }
 
     private static bool PropagateMove(Instruction move, int pointerSize)
     {

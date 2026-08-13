@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -572,6 +573,23 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.FloatAbs:
+                {
+                    var width = ((Immediate)instruction.Operands[2]).Value;
+                    var isDouble = width == 64;
+                    var expectedType = isDouble
+                        ? context.AppContext.SystemTypes.SystemDoubleType
+                        : context.AppContext.SystemTypes.SystemSingleType;
+                    EmitFloatAbsCore(instructions, module.CorLibTypeFactory, isDouble,
+                        () => LoadOperand(instruction.Operands[1], method, locals, writeLine, expectedType),
+                        () => StoreToOperand(instruction.Operands[0], method, locals, writeLine));
+                    break;
+                }
+
+            case OpCode.FloatMaxNumber:
+                EmitFloatMaxNumber(instruction, context, method, locals, writeLine);
+                break;
+
             default:
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown instruction: {instruction}"));
                 instructions.Add(CilOpCodes.Call, writeLine);
@@ -579,6 +597,113 @@ public static class IlGenerator
         }
 
         return instructions.ToList().GetRange(startIndex, instructions.Count - startIndex); // Return added IL
+    }
+
+    private static void EmitFloatMaxNumber(Instruction instruction, MethodAnalysisContext context,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        var module = method.DeclaringModule!;
+        var width = ((Immediate)instruction.Operands[3]).Value;
+        var isDouble = width == 64;
+        var expectedType = isDouble
+            ? context.AppContext.SystemTypes.SystemDoubleType
+            : context.AppContext.SystemTypes.SystemSingleType;
+
+        void LoadLeft() => LoadOperand(instruction.Operands[1], method, locals, writeLine, expectedType);
+        void LoadRight() => LoadOperand(instruction.Operands[2], method, locals, writeLine, expectedType);
+        void StoreResult() => StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+
+        EmitFloatMaxNumberCore(instructions, module.CorLibTypeFactory, isDouble, LoadLeft, LoadRight, StoreResult);
+    }
+
+    internal static void EmitFloatAbsCore(CilInstructionCollection instructions, CorLibTypeFactory factory,
+        bool isDouble, Action loadValue, Action storeResult)
+    {
+        var valueType = isDouble ? factory.Double : factory.Single;
+        var math = factory.CorLibScope.CreateTypeReference("System", "Math");
+        var abs = math.CreateMemberReference("Abs", MethodSignature.CreateStatic(valueType, [valueType]));
+
+        loadValue();
+        instructions.Add(CilOpCodes.Call, abs);
+        storeResult();
+    }
+
+    internal static void EmitFloatMaxNumberCore(CilInstructionCollection instructions, CorLibTypeFactory factory,
+        bool isDouble, Action loadLeft, Action loadRight, Action storeResult)
+    {
+        var valueType = isDouble ? factory.Double : factory.Single;
+        var systemType = factory.CorLibScope.CreateTypeReference("System", isDouble ? "Double" : "Single");
+        var isNaN = systemType.CreateMemberReference("IsNaN",
+            MethodSignature.CreateStatic(factory.Boolean, [valueType]));
+        var isNegative = systemType.CreateMemberReference("IsNegative",
+            MethodSignature.CreateStatic(factory.Boolean, [valueType]));
+        static void Target(CilInstruction branch, CilInstruction target) => branch.Operand = new CilInstructionLabel(target);
+
+        loadLeft();
+        instructions.Add(CilOpCodes.Call, isNaN);
+        var leftIsNumber = new CilInstruction(CilOpCodes.Brfalse, new CilInstructionLabel());
+        instructions.Add(leftIsNumber);
+        loadRight();
+        var leftWasNaN = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
+        instructions.Add(leftWasNaN);
+
+        var leftIsNumberTarget = new CilInstruction(CilOpCodes.Nop);
+        instructions.Add(leftIsNumberTarget);
+        Target(leftIsNumber, leftIsNumberTarget);
+
+        loadRight();
+        instructions.Add(CilOpCodes.Call, isNaN);
+        var neitherIsNaN = new CilInstruction(CilOpCodes.Brfalse, new CilInstructionLabel());
+        instructions.Add(neitherIsNaN);
+        loadLeft();
+        var rightWasNaN = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
+        instructions.Add(rightWasNaN);
+
+        var neitherIsNaNTarget = new CilInstruction(CilOpCodes.Nop);
+        instructions.Add(neitherIsNaNTarget);
+        Target(neitherIsNaN, neitherIsNaNTarget);
+
+        // Equal finite values need special zero handling: +0 is greater than -0.
+        loadLeft();
+        loadRight();
+        var valuesDiffer = new CilInstruction(CilOpCodes.Bne_Un, new CilInstructionLabel());
+        instructions.Add(valuesDiffer);
+        loadRight();
+        instructions.Add(CilOpCodes.Call, isNegative);
+        var useRightForEqual = new CilInstruction(CilOpCodes.Brfalse, new CilInstructionLabel());
+        instructions.Add(useRightForEqual);
+        loadLeft();
+        var equalRightWasNegative = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
+        instructions.Add(equalRightWasNegative);
+
+        var valuesDifferTarget = new CilInstruction(CilOpCodes.Nop);
+        instructions.Add(valuesDifferTarget);
+        Target(valuesDiffer, valuesDifferTarget);
+        loadRight();
+        loadLeft();
+        var useLeft = new CilInstruction(CilOpCodes.Blt, new CilInstructionLabel());
+        instructions.Add(useLeft);
+
+        var useRightTarget = new CilInstruction(CilOpCodes.Nop);
+        instructions.Add(useRightTarget);
+        Target(useRightForEqual, useRightTarget);
+        loadRight();
+        var rightWins = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
+        instructions.Add(rightWins);
+
+        var useLeftTarget = new CilInstruction(CilOpCodes.Nop);
+        instructions.Add(useLeftTarget);
+        Target(useLeft, useLeftTarget);
+        loadLeft();
+
+        var storeTarget = new CilInstruction(CilOpCodes.Nop);
+        instructions.Add(storeTarget);
+        Target(leftWasNaN, storeTarget);
+        Target(rightWasNaN, storeTarget);
+        Target(equalRightWasNegative, storeTarget);
+        Target(rightWins, storeTarget);
+        storeResult();
     }
     
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;

@@ -105,6 +105,8 @@ public class Instruction : IOperand
             case OpCode.Xor:
             case OpCode.Not:
             case OpCode.Negate:
+            case OpCode.FloatAbs:
+            case OpCode.FloatMaxNumber:
             case OpCode.CheckEqual:
             case OpCode.CheckGreater:
             case OpCode.CheckLess:
@@ -150,7 +152,7 @@ public class Instruction : IOperand
         var sources = OpCode switch
         {
             OpCode.Move or OpCode.ConditionalJump
-                or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
+                or OpCode.ShiftStack or OpCode.Not or OpCode.Negate or OpCode.FloatAbs
                 or OpCode.Newobj
                 => [_operands[1]],
 
@@ -160,6 +162,8 @@ public class Instruction : IOperand
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 => [_operands[2], _operands[1]],
+
+            OpCode.FloatMaxNumber => [_operands[2], _operands[1]],
 
             OpCode.Call => _operands.Skip(2).ToList(),
 

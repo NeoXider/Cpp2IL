@@ -37,6 +37,39 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
 
     private static Register Reg(Arm64Register reg) => new(null, NormalizeRegister(reg));
 
+    private static int ScalarFloatWidth(Arm64Register register) => register switch
+    {
+        >= Arm64Register.S0 and <= Arm64Register.S31 => 32,
+        >= Arm64Register.D0 and <= Arm64Register.D31 => 64,
+        _ => 0,
+    };
+
+    private static bool IsScalarFloatForm(Arm64Instruction instruction, int operandCount, out int width)
+    {
+        width = 0;
+        for (var index = 0; index < operandCount; index++)
+        {
+            var (kind, register, arrangement) = index switch
+            {
+                0 => (instruction.Op0Kind, instruction.Op0Reg, instruction.Op0Arrangement),
+                1 => (instruction.Op1Kind, instruction.Op1Reg, instruction.Op1Arrangement),
+                2 => (instruction.Op2Kind, instruction.Op2Reg, instruction.Op2Arrangement),
+                _ => throw new ArgumentOutOfRangeException(nameof(operandCount)),
+            };
+
+            var operandWidth = kind == Arm64OperandKind.Register && arrangement == Arm64ArrangementSpecifier.None
+                ? ScalarFloatWidth(register)
+                : 0;
+
+            if (operandWidth == 0 || width != 0 && operandWidth != width)
+                return false;
+
+            width = operandWidth;
+        }
+
+        return true;
+    }
+
     // integer register 31 is SP or ZR depending on context, callers must decide which
     private static bool IsReg31(Arm64Register reg) => reg is Arm64Register.X31 or Arm64Register.W31;
 
@@ -185,6 +218,20 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             instruction.SetOperand(0, targetInstruction);
         }
 
+        adrpOffsets.Clear();
+        return instructions;
+    }
+
+    internal List<Instruction> GetIsilFromInstruction(Arm64Instruction instruction, MethodAnalysisContext context)
+    {
+        if (adrpOffsets == null)
+            adrpOffsets = new();
+        else
+            adrpOffsets.Clear();
+
+        var instructions = new List<Instruction>();
+        var addresses = new List<ulong>();
+        ConvertInstructionStatement(instruction, instructions, addresses, context);
         adrpOffsets.Clear();
         return instructions;
     }
@@ -659,6 +706,18 @@ public class NewArmV8InstructionSet : Cpp2IlInstructionSet
             case Arm64Mnemonic.NEG:
             case Arm64Mnemonic.FNEG:
                 Add(address, OpCode.Negate, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                break;
+            case Arm64Mnemonic.FABS:
+                if (IsScalarFloatForm(instruction, 2, out var absWidth))
+                    Add(address, OpCode.FloatAbs, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), Imm(absWidth));
+                else
+                    Add(address, OpCode.NotImplemented, new StringLiteral($"Non-scalar FABS form: {instruction}"));
+                break;
+            case Arm64Mnemonic.FMAXNM:
+                if (IsScalarFloatForm(instruction, 3, out var maxWidth))
+                    Add(address, OpCode.FloatMaxNumber, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2), Imm(maxWidth));
+                else
+                    Add(address, OpCode.NotImplemented, new StringLiteral($"Non-scalar FMAXNM form: {instruction}"));
                 break;
             case Arm64Mnemonic.LSL:
                 Add(address, OpCode.ShiftLeft, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));

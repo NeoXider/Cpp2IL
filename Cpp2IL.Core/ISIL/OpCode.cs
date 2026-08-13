@@ -89,6 +89,18 @@ public enum OpCode
     /// <summary>Negates op 2, moves the result into op 1</summary>
     Negate,
 
+    /// <summary>
+    /// Clears the sign bit of the scalar IEEE-754 value in op 2 and moves the result into op 1.
+    /// Op 3 is the scalar width (32 or 64 bits).
+    /// </summary>
+    FloatAbs,
+
+    /// <summary>
+    /// IEEE-754 maximumNumber of op 2 and op 3, moved into op 1. A sole NaN loses to the number,
+    /// and positive zero wins over negative zero. Op 4 is the scalar width (32 or 64 bits).
+    /// </summary>
+    FloatMaxNumber,
+
     /// <summary>Moves 1 into op 1, if op 2 and op 3 are equal</summary>
     CheckEqual,
 
