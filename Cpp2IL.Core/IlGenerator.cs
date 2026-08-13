@@ -433,7 +433,8 @@ public static class IlGenerator
                 // An interface target has no concrete body to call non-virtually. Interface dispatch
                 // recovery resolves to the interface slot, so preserve managed dispatch and the null
                 // check by emitting callvirt.
-                instructions.Add(!targetMethod.IsStatic && targetMethod.DeclaringType?.IsInterface == true
+                instructions.Add(!targetMethod.IsStatic
+                                 && (instruction.IsVirtualDispatch || targetMethod.DeclaringType?.IsInterface == true)
                     ? CilOpCodes.Callvirt
                     : CilOpCodes.Call, importedMethod);
 

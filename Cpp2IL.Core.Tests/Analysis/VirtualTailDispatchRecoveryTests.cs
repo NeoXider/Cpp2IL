@@ -36,6 +36,7 @@ public class VirtualTailDispatchRecoveryTests
         {
             Assert.That(changed, Is.True);
             Assert.That(fixture.Dispatch.OpCode, Is.EqualTo(OpCode.Call));
+            Assert.That(fixture.Dispatch.IsVirtualDispatch, Is.True);
             Assert.That(fixture.Dispatch.Operands[0], Is.SameAs(_toString));
             Assert.That(fixture.Dispatch.Operands[2], Is.SameAs(fixture.Receiver));
             Assert.That(fixture.Block.Instructions[^1].OpCode, Is.EqualTo(OpCode.Return));

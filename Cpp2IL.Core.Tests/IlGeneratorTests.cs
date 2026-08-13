@@ -152,6 +152,64 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void RecoveredClassVirtualDispatch_EmitsCallvirt()
+    {
+        var app = Cpp2IlApi.CurrentAppContext!;
+        var assembly = app.Assemblies[0];
+        var virtualType = assembly.InjectType(
+            "Cpp2IL.Core.Tests",
+            "VirtualType",
+            app.SystemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public | ReflectionTypeAttributes.Class);
+        var targetContext = new InjectedMethodAnalysisContext(
+            virtualType,
+            "VirtualTarget",
+            app.SystemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Virtual,
+            []);
+        var callerContext = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "Caller",
+            app.SystemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            []);
+        var receiver = new LocalVariable("receiver", new Register(null, "X0"), virtualType);
+        var dispatch = new Instruction(0, OpCode.CallVoid, targetContext, receiver)
+        {
+            IsVirtualDispatch = true,
+        };
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([dispatch, new Instruction(1, OpCode.Return)]);
+        callerContext.Locals = [receiver];
+        callerContext.ParameterLocals = [receiver];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ClassVirtualCallTest.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var host = new TypeDefinition("Cpp2IL.Core.Tests", "Host", TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(host);
+        virtualType.PutExtraData("AsmResolverType", host);
+        var targetDefinition = new MethodDefinition(
+            "VirtualTarget",
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.NewSlot,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        host.Methods.Add(targetDefinition);
+        targetContext.PutExtraData("AsmResolverMethod", targetDefinition);
+        var callerDefinition = new MethodDefinition(
+            "Caller",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        host.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(il.Any(i => i.OpCode == CilOpCodes.Callvirt), Is.True);
+            Assert.That(il.Any(i => i.OpCode == CilOpCodes.Call), Is.False);
+        }
+    }
+
+    [Test]
     public void ExtendedIntegerAdd_EmitsSignExtendAndShift()
     {
         var app = Cpp2IlApi.CurrentAppContext!;

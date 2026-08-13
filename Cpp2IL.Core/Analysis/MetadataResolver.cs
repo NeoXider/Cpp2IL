@@ -762,6 +762,7 @@ public static class MetadataResolver
                 }
 
                 callingConventions?.RemapRawArguments(instruction, resolved);
+                instruction.IsVirtualDispatch = true;
 
                 // the MethodInfo field is also the same method, name it, for cleanliness and so it can
                 // serve as a hidden final parameter if needed

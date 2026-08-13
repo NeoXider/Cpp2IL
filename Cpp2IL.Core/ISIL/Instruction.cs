@@ -39,6 +39,13 @@ public class Instruction : IOperand
     /// </summary>
     public IntegerSourceModifier? IntegerSource2Modifier;
 
+    /// <summary>
+    /// The native target came from an exact managed vtable lookup. This provenance is required so
+    /// IL generation preserves runtime override dispatch with <c>callvirt</c> after replacing the
+    /// native function pointer with its managed slot method.
+    /// </summary>
+    public bool IsVirtualDispatch;
+
     public bool IsFallThrough =>
         OpCode switch
         {
@@ -259,6 +266,9 @@ public class Instruction : IOperand
             return false;
 
         if (IntegerSource2Modifier != other.IntegerSource2Modifier)
+            return false;
+
+        if (IsVirtualDispatch != other.IsVirtualDispatch)
             return false;
 
         if (Index != other.Index)
