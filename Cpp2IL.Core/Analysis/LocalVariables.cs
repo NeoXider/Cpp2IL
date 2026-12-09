@@ -227,6 +227,11 @@ public static class LocalVariables
     /// </summary>
     public static void ResolveTypesAndFields(MethodAnalysisContext method)
     {
+        // Fold scratch-register address arithmetic (add x8, obj, #off; str x0, [x8]) back into
+        // the memory access while still in SSA, so the accesses below read [obj + off] and
+        // ResolveFieldOffsets can recognise the field. Exact only; see AddressArithmeticFolder.
+        AddressArithmeticFolder.Run(method);
+
         // Seed types from fixed ground truth - the method's own signature, and type-metadata global
         // loads. Applied once up front and, being applied first, they win over anything inferred later.
         PropagateFromReturn(method);
