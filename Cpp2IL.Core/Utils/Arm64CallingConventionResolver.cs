@@ -100,7 +100,7 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
         int floating = 0;
         int stack = 0;
 
-        void AddParameter(TypeAnalysisContext? type)
+        void AddParameter(ParameterAnalysisContext? par)
         {
             int integerCount = par == null ? 1 : IntegerRegisterCount(par);
             int floatingCount = par == null ? 0 : FloatingPointRegisterCount(par);

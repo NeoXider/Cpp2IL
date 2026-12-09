@@ -113,7 +113,7 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
         // exact shape before inspecting the implementation body.
         var target = FindPointerToBooleanCallTargetThroughPureBranchThunks(
             typeIsInstanceOfType.MethodPointer,
-            address => NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(_appContext.Binary, address, false),
+            address => NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(_appContext, address, false),
             MaxKeyFunctionThunkDepth);
         if (target == 0)
         {
@@ -283,7 +283,7 @@ public class NewArm64KeyFunctionAddresses : BaseKeyFunctionAddresses
             // a call+barrier wrapper and a B-only inline thunk which returns the initialized handle.
             // The generic thunk finder looks for a branch to the wrapper and therefore misses the sibling.
             var wrapper = NewArm64Utils.GetArm64MethodBodyAtVirtualAddress(
-                _appContext.Binary, il2cpp_codegen_initialize_runtime_metadata, false);
+                _appContext, il2cpp_codegen_initialize_runtime_metadata, false);
             var implementation = wrapper.FirstOrDefault(instruction => instruction.Mnemonic == Arm64Mnemonic.BL);
             if (implementation.Mnemonic == Arm64Mnemonic.BL)
             {
